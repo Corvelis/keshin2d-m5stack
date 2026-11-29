@@ -1,0 +1,46 @@
+# Keshin2D for M5Stack
+
+[日本語](README.md) | English
+
+Run the Chiwa and Airogu characters directly on M5Stack hardware. The firmware includes an automatic demo, finger tracking, and 22 expressions.
+
+## Hardware demos
+
+### StopWatch
+
+https://github.com/user-attachments/assets/d4d53458-e53c-4231-86b6-7841db7e10d1
+
+### StackChan (CoreS3)
+
+https://github.com/user-attachments/assets/a6cf421d-e6f2-438d-8b21-0504b7ee95ce
+
+## Supported devices and installation
+
+1. Install PlatformIO Core. [Installation guide](https://docs.platformio.org/en/latest/core/installation/index.html)
+2. Download this repository and open a terminal in the project folder.
+3. Connect your device with a USB data cable and run the matching command.
+
+| Device | Upload command |
+| --- | --- |
+| M5Stack StopWatch | `pio run -e stopwatch -t upload` |
+| CoreS3-based StackChan or M5Stack CoreS3 | `pio run -e cores3 -t upload` |
+
+Uploading also updates the bootloader and partition table. If you plan to return to your current firmware, prepare a way to restore it first. To build for both devices, run `pio run`.
+
+## Controls
+
+Chiwa starts in Demo mode. Touch the character to enter Live mode. The head and eyes follow your finger, and the character looks around gently after you lift your finger.
+
+| Action | Touchscreen | StopWatch buttons | StackChan rear sensor |
+| --- | --- | --- | --- |
+| Switch between Demo and Live | Tap the left `Demo` / `Live` button | Press the yellow button once | — |
+| Change the expression | Tap the right `Face` / expression button | Press the blue button once | — |
+| Switch characters | Hold the right `Face` / expression button | Press the blue button twice quickly | Tap once |
+
+Changing the expression enters Live mode. You can switch characters in either mode.
+
+## License
+
+The firmware code and Airogu's original artwork are available under the MIT License. [MIT License](LICENSE)
+
+Chiwa uses MIT-licensed assets from rotejin's Keshin2D. [Chiwa license](assets/chiwa/LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

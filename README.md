@@ -1,6 +1,18 @@
 # Keshin2D for M5Stack
 
+日本語 | [English](README.en.md)
+
 チワちゃんとあいろぐちゃんを本体で動かす表示デモです。自動デモ、指追従、22種類の表情切り替えが使えます。
+
+## 実機デモ
+
+### StopWatch
+
+https://github.com/user-attachments/assets/d4d53458-e53c-4231-86b6-7841db7e10d1
+
+### スタックチャン（CoreS3）
+
+https://github.com/user-attachments/assets/a6cf421d-e6f2-438d-8b21-0504b7ee95ce
 
 ## 対応機種と書き込み
 
