@@ -1,8 +1,10 @@
 # Keshin2D for M5Stack
 
+Keshin2Dのキャラクター描画を、M5Stack StopWatchとCoreS3版スタックチャン向けに移植したファームウェアです。 [Keshin2D 本家リポジトリ（rotejin/Keshin2D）](https://github.com/rotejin/Keshin2D)
+
 日本語 | [English](README.en.md)
 
-チワちゃんとあいろぐちゃんを本体で動かす表示デモです。自動デモ、指追従、22種類の表情切り替えが使えます。
+チワちゃんとあいろぐちゃんで、自動デモ、指追従、22種類の表情切り替えを試せます。
 
 ## 実機デモ
 

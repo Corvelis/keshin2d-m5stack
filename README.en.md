@@ -1,8 +1,10 @@
 # Keshin2D for M5Stack
 
+This firmware ports Keshin2D's 2D character rendering to the M5Stack StopWatch and CoreS3-based StackChan. [Original Keshin2D repository (rotejin/Keshin2D)](https://github.com/rotejin/Keshin2D)
+
 [日本語](README.md) | English
 
-Run the Chiwa and Airogu characters directly on M5Stack hardware. The firmware includes an automatic demo, finger tracking, and 22 expressions.
+Try the automatic demo, finger tracking, and 22 expressions with the included Chiwa and Airogu characters.
 
 ## Hardware demos
 
