@@ -43,4 +43,4 @@ Changing the expression enters Live mode. You can switch characters in either mo
 
 The firmware code and Airogu's original artwork are available under the MIT License. [MIT License](LICENSE)
 
-Chiwa uses MIT-licensed assets from rotejin's Keshin2D. [Chiwa license](assets/chiwa/LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+Chiwa uses MIT-licensed assets from rotejin's Keshin2D. [Chiwa license](assets/chiwa/LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.en.md)

@@ -1,5 +1,7 @@
 # 第三者の権利表示
 
+日本語 | [English](THIRD_PARTY_NOTICES.en.md)
+
 ## 同梱素材とコード
 
 - Keshin2Dのチワちゃんのモデル、画像、デモデータ。Copyright (c) 2026 ろてじん。MIT。[Keshin2D](https://github.com/rotejin/Keshin2D/tree/028bd9a61c1f65f2b73f2a41460ba01eb9221dee) · [ライセンス全文](assets/chiwa/LICENSE)
