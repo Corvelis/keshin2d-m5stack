@@ -1,0 +1,73 @@
+--- a/js/avatar.js
++++ b/js/avatar.js
+@@ -379,6 +379,9 @@
+   band: EDGE_BAND, k: 1,
+   bulge: (y) => 0.17 + 0.1 * Math.exp(-(((y - 960) / 170) ** 2)),
+ };
++// A model can keep its lower outline rounded in pitch by giving the jaw
++// one depth, with a smooth transition from the cheeks.
++const OUTLINE = model.jawPitch ? { ...SKIN, jawPitch: model.jawPitch } : SKIN;
+ // 髪の殻。前髪は顔と同じように動き、顔の横（もみあげ）へ行くほど奥行きが小さい。
+ // 後ろ髪は頭の後ろ側（奥行きがマイナス）なので、顔と逆向きに動く。
+ // 半幅を高さによらず一定にしてあるので、縦に垂れた房は上から下まで同じだけ動く（途中で曲がらない）
+@@ -465,6 +468,11 @@
+     e *= tune.depth;
+     const Ap = clamp(S.Zc(y) * tune.depth - e, -1.2 * R, Math.max(1.2 * R, A)); zP = e + Ap * bell;
+   }
++  if (S.jawPitch) {
++    const { start, end, up, down } = S.jawPitch;
++    const depth = lerp(down, up, sstep(-0.09, 0.09, pose.sinP)) * R0 * tune.depth;
++    zP = lerp(zP, depth, sstep(start, end, y));
++  }
+   if (S.ZP) zP = S.ZP(y) * S.k * tune.depth * bell;   // 上下だけ、別の奥行き（帽子のドーム。model.json の hatDome）
+   const topW = S.crown ? 1 - sstep(FACE_TOP + 0.06 * FACE_H, FACE_TOP + 0.41 * FACE_H, y) : 0;
+   const crownX = sg * as * R0 * topW * 0.2;
+@@ -531,6 +539,12 @@
+ //             前のモデル（kurage02。30°）は、口 1.65・鼻 2.11・あご先 1.24: あご・口・鼻が、目より先へ出すぎ（= 目が遅れている）。
+ //             頭の輪郭を基準にすると、鼻とあご先は目安どおりで、目と眉が 0.074R（29 画素）遅れ、口が 0.033R（13 画素）出すぎ。
+ //             そこで、目と眉を xz ぶん先へ動かして、あご先の真上に置き、口は lead を小さくして、あご先より 0.078E（30°のとき）だけ先に置く
++// Let a model reduce the side-to-side squeeze of its eyes and brows
++// and adjust the projection of its nose independently of head travel.
++const FACE_PERSPECTIVE = model.facePerspective ?? {};
++const EYE_WIDTH_BIAS = FACE_PERSPECTIVE.eyeWidthBias ?? 0.55;
++const BROW_WIDTH_BIAS = FACE_PERSPECTIVE.browWidthBias ?? 0.5;
++const NOSE_DEPTH = FACE_PERSPECTIVE.noseDepth ?? 1.25;
+ const EYE_XZ = (q.has('eyeXz') ? +q.get('eyeXz') : 0.154) * R0, MOUTH_LEAD_FIT = q.has('mLead') ? +q.get('mLead') : 0.077;
+ function makeGroup(ax, ay, z, zx, zPitch, opt) {
+   const g = { ax, ay, p: [0, 0], sx: 1, sy: 1, sh: 0, A: 0, Q: 0, qk: 0, ql: 0, aw: (opt && opt.aw) || 1, px: opt && typeof opt.px === 'number' ? opt.px : ax };
+@@ -617,7 +631,7 @@
+   if (e.hasNarrow) EXPR['にこ'] = { eyeNarrow: 1, mouthForm: 0.2 };
+   if (e.hasFrames && byName['口コマ2']) EXPR['笑顔'] = { eyeSmile: 1, eyeMul: 0, mouthOpen: 0.62, browY: 0.25 };
+   e.cb = 0;
+-  e.group = makeGroup(c.iris[0], c.iris[1], 0.65 * R0, 0.55, 0.75 * R0, { xz: EYE_XZ });
++  e.group = makeGroup(c.iris[0], c.iris[1], 0.65 * R0, EYE_WIDTH_BIAS, 0.75 * R0, { xz: EYE_XZ });
+   e.cx = c.iris[0]; e.cy = c.iris[1];
+   // まつげの張り出し: 横を向くと、奥側の目は幅が縮む（顔の面に貼り付いた絵として縮む）。まつげは顔の面から立っている毛なので、
+   // 目尻より外のまつげ（はね）は縮めず、もとの長さのまま外へ出す。顔の輪郭の線を越えて、外へはみ出して見える（手描きの絵と同じ）。
+@@ -683,7 +697,7 @@
+   return e;
+ }
+ const eyes = { R: makeEye(model.curves.eyeR), L: makeEye(model.curves.eyeL) };
+-const brows = { R: makeGroup(model.curves.browR[0], model.curves.browR[1], 0.94 * R0, 0.5, 0, { xz: EYE_XZ }), L: makeGroup(model.curves.browL[0], model.curves.browL[1], 0.94 * R0, 0.5, 0, { xz: EYE_XZ }) };
++const brows = { R: makeGroup(model.curves.browR[0], model.curves.browR[1], 0.94 * R0, BROW_WIDTH_BIAS, 0, { xz: EYE_XZ }), L: makeGroup(model.curves.browL[0], model.curves.browL[1], 0.94 * R0, BROW_WIDTH_BIAS, 0, { xz: EYE_XZ }) };
+ 
+ // ---- 髪の揺れ（ばね振り子） -------------------------------------------------
+ // phi が根元側の振れ角、phi2 が毛先の遅れ。k ばね、c 減衰、gain 頭の動きの効き、grav 傾けたとき垂れる量
+@@ -1349,7 +1363,7 @@
+ // model.noseAxis: 鼻すじの x。数 1 つか、[左を向くとき, 右を向くとき]。書かなければ、顔のまん中の線を鼻の絵の中へ寄せた所
+ // （鼻の絵が、まん中の線より右にあると、絵の左の端になる。そういう絵で右を向くと、鼻の全部が「向いた側の半分」として詰まり、線になって消えた）
+ const NA_ = model.noseAxis, noseAx0 = noseL ? clamp(HX, noseL.x, noseL.x + noseL.w) : HX;
+-const nose = makeGroup(1500, 940, 1.25 * R0, 0, 0, { lead: 0.1, asym: 1.85, aw: 8, fit: [FIT_Z, FIT_Z],
++const nose = makeGroup(1500, 940, NOSE_DEPTH * R0, 0, 0, { lead: 0.1, asym: 1.85, aw: 8, fit: [FIT_Z, FIT_Z],
+   px: Array.isArray(NA_) ? NA_[0] : typeof NA_ === 'number' ? NA_ : noseAx0, pxR: Array.isArray(NA_) ? NA_[1] : undefined });
+ const cheeks = [makeGroup(1325, 952, SKIN, 0.4), makeGroup(1675, 952, SKIN, 0.4)];
+ const pin = makeGroup(1840, 535, SHELL.bangs, 0.5);
+@@ -1504,7 +1518,7 @@
+     const isLine = n === '輪郭線';
+     const p = skinPart(n === '輪郭ベース' || isLine ? NONE : FACE);
+     p.cell = isLine ? 20 : 24;
+-    const S = n === '頬' ? SHADE : SKIN;   // 顔影は輪郭の形に沿った影なので輪郭と同じ動き。頬の赤みだけ平らに上下させる
++    const S = n === '頬' ? SHADE : OUTLINE;   // 顔影は輪郭の形に沿った影なので輪郭と同じ動き。頬の赤みだけ平らに上下させる
+     p.deform = (x, y, out) => {
+       surfMap(S, x, y, out);
+       headPose(out);
