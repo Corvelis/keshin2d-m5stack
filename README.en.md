@@ -18,6 +18,10 @@ https://github.com/user-attachments/assets/a6cf421d-e6f2-438d-8b21-0504b7ee95ce
 
 ## Supported devices and installation
 
+Download the prebuilt firmware for StopWatch or CoreS3 and follow the flashing instructions. [GitHub Releases](https://github.com/Corvelis/keshin2d-m5stack/releases)
+
+### Build and flash from source
+
 1. Install PlatformIO Core. [Installation guide](https://docs.platformio.org/en/latest/core/installation/index.html)
 2. Download this repository and open a terminal in the project folder.
 3. Connect your device with a USB data cable and run the matching command.

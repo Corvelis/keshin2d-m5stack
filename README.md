@@ -18,6 +18,10 @@ https://github.com/user-attachments/assets/a6cf421d-e6f2-438d-8b21-0504b7ee95ce
 
 ## 対応機種と書き込み
 
+StopWatch用とCoreS3用のビルド済みファームウェア、書き込み手順はこちらです。 [GitHub Releases](https://github.com/Corvelis/keshin2d-m5stack/releases)
+
+### ソースからビルドして書き込む
+
 1. PCにPlatformIO Coreを用意します。[インストール方法](https://docs.platformio.org/en/latest/core/installation/index.html)
 2. このリポジトリを取得し、展開したフォルダでターミナルを開きます。
 3. 書き込む本体をデータ通信用USBケーブルで接続し、対応するコマンドを1つ実行します。
