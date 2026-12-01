@@ -1,5 +1,6 @@
 #include "RigRenderer.h"
 
+#include <array>
 #include <cmath>
 #include <type_traits>
 
@@ -39,10 +40,11 @@ struct Geometry {
   unsigned samples[4];
   int weights[4];
   float pivotX, pivotY, sine, cosine, lift, sway;
+  RigTransform transform;
 
-  Geometry(const RigScene& scene, RigPose pose)
+  Geometry(const RigScene& scene, RigPose pose, RigTransform view)
       : pivotX(scene.pivotX()), pivotY(scene.pivotY()), sine(std::sin(pose.roll)), cosine(std::cos(pose.roll)),
-        lift(pose.lift), sway(pose.sway) {
+        lift(pose.lift), sway(pose.sway), transform(view) {
     const int x = (std::clamp(pose.yaw, -kHeadPoseLimit, kHeadPoseLimit) + kHeadPoseLimit) * 2;
     const int y = (std::clamp(pose.pitch, -kHeadPoseLimit, kHeadPoseLimit) + kHeadPoseLimit) * 2;
     const int col = std::min(x / 256, int(kPoseSide) - 2);
@@ -76,6 +78,16 @@ struct Geometry {
     const int x0 = std::min(left, box.x - padding), y0 = std::min(top, box.y);
     return {x0, y0, std::max(right, box.x + box.w + padding) - x0,
             std::max(bottom, box.y + box.h) - y0};
+  }
+
+  Rect coverage(Rect box, unsigned motion) const {
+    box = posedBounds(box, motion);
+    if (transform.scale == 1 && transform.x == 0 && transform.y == 0) return box;
+    const int left = std::floor(box.x * transform.scale + transform.x);
+    const int top = std::floor(box.y * transform.scale + transform.y);
+    const int right = std::ceil((box.x + box.w) * transform.scale + transform.x);
+    const int bottom = std::ceil((box.y + box.h) * transform.scale + transform.y);
+    return {left, top, right - left, bottom - top};
   }
 
   void row(const RigLayer& layer, unsigned r, Vertex* out) const {
@@ -116,7 +128,7 @@ struct Geometry {
         x = pivotX + dx * cosine - dy * sine;
         y = pivotY + dx * sine + dy * cosine + lift;
       }
-      out[col] = {x, y, col * u, v};
+      out[col] = {x * transform.scale + transform.x, y * transform.scale + transform.y, col * u, v};
     }
   }
 };
@@ -129,7 +141,7 @@ int firstSample(float position) {
   return integer + (integer < offset);
 }
 
-template <unsigned Flags>
+template <unsigned Flags, bool RelaxMouth = false>
 struct Rasterizer {
   Rect clip;
   int stride, firstRow;
@@ -138,18 +150,24 @@ struct Rasterizer {
   const uint32_t* palette;
   const uint16_t* texture;
   unsigned width, height, overlay;
+  const uint16_t* smallerMouth = nullptr;
+  unsigned mouthRelax = 0;
   bool linearSampling = false;
 
   uint16_t sampleFeature(unsigned texel, uint16_t background, uint8_t mask) const {
-    const uint16_t index = texture[texel];
-    if (!index) return background;
-    const uint32_t sample = palette[index];
-    unsigned alpha = sample >> 16;
-    if constexpr (Flags & ClippedToFace) alpha = (alpha * mask + 16) >> 5;
-    if constexpr (Flags & BrowOverlay) alpha = (alpha * overlay + 16) >> 5;
-    if (alpha == 32) return uint16_t(sample);
-    if (!alpha) return background;
-    return blend(sample, background, alpha);
+    const auto composite = [&](uint16_t index) {
+      if (!index) return background;
+      const uint32_t sample = palette[index];
+      unsigned alpha = sample >> 16;
+      if constexpr (Flags & ClippedToFace) alpha = (alpha * mask + 16) >> 5;
+      if constexpr (Flags & BrowOverlay) alpha = (alpha * overlay + 16) >> 5;
+      if (alpha == 32) return uint16_t(sample);
+      if (!alpha) return background;
+      return blend(sample, background, alpha);
+    };
+    const uint16_t current = composite(texture[texel]);
+    if constexpr (RelaxMouth) return blend(composite(smallerMouth[texel]), current, mouthRelax);
+    return current;
   }
 
   uint16_t filterFeature(int u, int v, uint16_t background, uint8_t mask) const {
@@ -183,6 +201,16 @@ struct Rasterizer {
       const int ty = std::clamp(v >> 12, 0, int(height) - 1);
       const unsigned texel = ty * width + tx;
       const uint16_t index = texture[texel];
+      if constexpr (RelaxMouth) {
+        const uint16_t smaller = smallerMouth[texel];
+        if (index == 0 && smaller == 0) continue;
+        const auto composite = [&](uint16_t color) {
+          const uint32_t sample = palette[color];
+          return blend(sample, *pixel, ((sample >> 16) * *mask + 16) >> 5);
+        };
+        *pixel = blend(composite(smaller), composite(index), mouthRelax);
+        continue;
+      }
       if (index == 0) continue;
       const uint32_t sample = palette[index];
       unsigned alpha = sample >> 16;
@@ -242,8 +270,8 @@ struct Rasterizer {
   }
 };
 
-template <unsigned Flags>
-void drawLayer(const RigLayer& layer, const Geometry& pose, const Rasterizer<Flags>& raster) {
+template <unsigned Flags, bool RelaxMouth>
+void drawLayer(const RigLayer& layer, const Geometry& pose, const Rasterizer<Flags, RelaxMouth>& raster) {
   Vertex vertices[2][kMaxRigColumns];
   pose.row(layer, 0, vertices[0]);
   for (unsigned row = 1; row < layer.rows; ++row) {
@@ -265,6 +293,133 @@ bool overlaps(Rect first, Rect second) {
          first.y < second.y + second.h && second.y < first.y + first.h;
 }
 
+std::array<Vertex, 4> stageQuad(const RigLayer& layer, const Geometry& geometry,
+                                const StagePart& part, float flex, float mouthHinge) {
+  // Follow the base feature's local axes. Art that extends beyond the normal
+  // lip rectangle still stays attached when the head turns.
+  Vertex top[kMaxRigColumns], bottom[kMaxRigColumns];
+  geometry.row(layer, 0, top);
+  geometry.row(layer, layer.rows - 1, bottom);
+  const unsigned mid = layer.columns / 2, lo = mid - 1, hi = std::min(mid + 1, layer.columns - 1);
+  const auto* restTop = layer.points;
+  const auto* restBottom = restTop + 2 * layer.columns * (layer.rows - 1);
+  const auto restAverage = [&](unsigned i) { return (restTop[i] + restBottom[i]) / 32.0f; };
+  const float x0 = restAverage(2 * mid), y0 = restAverage(2 * mid + 1);
+  const float ux = restAverage(2 * hi) - restAverage(2 * lo);
+  const float uy = restAverage(2 * hi + 1) - restAverage(2 * lo + 1);
+  const float vx = (restBottom[2 * mid] - restTop[2 * mid]) / 16.0f;
+  const float vy = (restBottom[2 * mid + 1] - restTop[2 * mid + 1]) / 16.0f;
+  const float determinant = ux * vy - uy * vx;
+  if (std::abs(determinant) < 0.001f) return {};
+  const float inverse = 1 / determinant;
+  const float cx = (top[mid].x + bottom[mid].x) * 0.5f;
+  const float cy = (top[mid].y + bottom[mid].y) * 0.5f;
+  const float bx = (top[hi].x + bottom[hi].x - top[lo].x - bottom[lo].x) * 0.5f;
+  const float by = (top[hi].y + bottom[hi].y - top[lo].y - bottom[lo].y) * 0.5f;
+  const float dx = bottom[mid].x - top[mid].x, dy = bottom[mid].y - top[mid].y;
+  const auto point = [&](float x, float y, float u, float v) {
+    x += part.x - x0;
+    y += part.y - y0 + (y - part.spanY * mouthHinge) * flex;
+    const float a = (x * vy - y * vx) * inverse;
+    const float b = (y * ux - x * uy) * inverse;
+    return Vertex{cx + bx * a + dx * b, cy + by * a + dy * b, u, v};
+  };
+  return {point(0, 0, 0, 0), point(part.spanX, 0, part.width, 0),
+          point(0, part.spanY, 0, part.height), point(part.spanX, part.spanY, part.width, part.height)};
+}
+
+Rect stageQuadBounds(const std::array<Vertex, 4>& quad) {
+  const auto [a, b, c, d] = quad;
+  const int left = std::floor(std::min({a.x, b.x, c.x, d.x}));
+  const int top = std::floor(std::min({a.y, b.y, c.y, d.y}));
+  const int right = std::ceil(std::max({a.x, b.x, c.x, d.x}));
+  const int bottom = std::ceil(std::max({a.y, b.y, c.y, d.y}));
+  return {left, top, right - left, bottom - top};
+}
+
+std::array<Vertex, 4> posedStagePart(const RigLayer& layer, const Geometry& geometry,
+                                     StageFaceArt art, StagePart part, RigPose pose) {
+  const float flex = layer.group == 1 ? pose.stageMouthFlex / 64.0f : 0.0f;
+  // The painted cartoon shout overlaps the chin. Keep its bottom edge down
+  // while the opening changes, so the chin line does not flash through.
+  return stageQuad(layer, geometry, part, flex, art.mouthOutsideFace() ? 0.88f : 0.24f);
+}
+
+void shadeStageFace(Rect clip, Rect face, int tint, int stride, int firstRow,
+                    uint16_t* output, const uint8_t* stencil) {
+  const int amount = std::abs(tint);
+  const uint16_t color = tint > 0 ? 0xf34b : 0x296b;
+  const int left = std::max(clip.x, face.x), right = std::min(clip.x + clip.w, face.x + face.w);
+  const int top = std::max(clip.y, face.y), bottom = std::min(clip.y + clip.h, face.y + face.h);
+  if (left >= right || top >= bottom) return;
+  const int gradient = std::max(1, face.h * 2 / 3);
+  for (int y = top; y < bottom; ++y) {
+    const int distance = tint > 0 ? y - face.y : face.y + face.h - y;
+    const int alpha = std::clamp((distance - face.h / 4) * amount / gradient, 0, amount);
+    if (!alpha) continue;
+    const int base = (y - firstRow) * stride;
+    for (int x = left; x < right; ++x) {
+      const auto opacity = (stencil[base + x] * alpha + 16) >> 5;
+      if (opacity) output[base + x] = blend(color, output[base + x], opacity);
+    }
+  }
+}
+
+void drawStageTear(const RigLayer& eye, const Geometry& geometry, Rect clip, unsigned opacity, uint8_t phase,
+                   int stride, int firstRow, uint16_t* output, const uint8_t* stencil) {
+  Vertex edge[kMaxRigColumns];
+  geometry.row(eye, eye.rows - 1, edge);
+  const auto outer = edge[eye.group == 2 ? 0 : eye.columns - 1];
+  const auto middle = edge[eye.columns / 2];
+  const float size = eye.height * geometry.transform.scale;
+  const float x0 = 0.66f * middle.x + 0.34f * outer.x;
+  const float y0 = 0.66f * middle.y + 0.34f * outer.y - 0.34f * size;
+  const float length = 0.55f * size * (0.72f + 0.28f * opacity / 32);
+  const float drift = (outer.x - middle.x) * 0.13f;
+  const float radius = std::clamp(0.062f * size, 1.2f, 3.4f);
+  const float flowing = uint8_t(phase + (eye.group == 2 ? 0 : 83)) / 255.0f;
+  const int bottom = std::min(clip.y + clip.h, int(std::ceil(y0 + length)));
+  for (int y = std::max(clip.y, int(std::floor(y0))); y < bottom; ++y) {
+    const float t = std::clamp((y + 0.5f - y0) / length, 0.0f, 1.0f);
+    const float x = x0 + drift * t * t;
+    const float w = radius * std::min({1.0f, t * 13 + 0.3f, (1 - t) * 9});
+    const float highlight = std::max(0.0f, 1.0f - 7.0f * std::abs(t - flowing));
+    const uint16_t water = blend(0xe7ff, 0x7d9f, std::lround(25 * highlight));
+    const int first = std::max(clip.x, int(std::floor(x - w)));
+    const int last = std::min(clip.x + clip.w, int(std::ceil(x + w)));
+    const int base = (y - firstRow) * stride;
+    for (int col = first; col < last; ++col) {
+      const float delta = col + 0.5f - x;
+      const float edgeCoverage = std::clamp(w + 0.6f - std::abs(delta), 0.0f, 1.0f);
+      const unsigned alpha = std::lround(stencil[base + col] * opacity * edgeCoverage / 32);
+      if (alpha) output[base + col] = blend(delta < -0.18f * radius ? 0xe7ff : water,
+                                             output[base + col], alpha);
+    }
+  }
+}
+
+std::array<Vertex, 4> waveQuad(const WaveFrame& wave, const WaveTexture& layer, unsigned part) {
+  float x = wave.x, y = wave.y, angle = wave.elbow;
+  if (part == PropCover) {
+    x = wave.coverX;
+    y = wave.coverY;
+    angle = 0;
+  } else if (part == Palm) {
+    const float s = std::sin(angle), c = std::cos(angle);
+    const auto& hand = *wave.hand;
+    x += (hand.wristX * c - hand.wristY * s) * wave.scale;
+    y += (hand.wristX * s + hand.wristY * c) * wave.scale;
+    angle += wave.wrist;
+  }
+  const float s = std::sin(angle) * wave.scale, c = std::cos(angle) * wave.scale;
+  const auto point = [&](float u, float v) {
+    const float dx = layer.x + u, dy = layer.y + v;
+    return Vertex{x + dx * c - dy * s, y + dx * s + dy * c, u, v};
+  };
+  return {point(0, 0), point(layer.width, 0), point(0, layer.height),
+          point(layer.width, layer.height)};
+}
+
 unsigned variant(unsigned group, RigPose pose) {
   if (group == 1) return pose.mouth;
   const unsigned eye = (group == 3 || group == 5) && pose.leftEyes < kGazeCount + kBlinkCount
@@ -276,14 +431,14 @@ unsigned variant(unsigned group, RigPose pose) {
 
 }  // namespace
 
-Rect motionDamage(const RigScene& scene, Rect canvas, RigPose first, RigPose next) {
-  const Geometry before(scene, first), after(scene, next);
+Rect motionDamage(const RigScene& scene, Rect canvas, RigPose first, RigPose next, RigTransform transform) {
+  const Geometry before(scene, first, transform), after(scene, next, transform);
   int left = canvas.w, top = canvas.h, right = 0, bottom = 0;
   for (unsigned i = 0; i < scene.layerCount(); ++i) {
     if (!scene.moves(i)) continue;
     const Rect box = scene.bounds(i);
     const unsigned motion = scene.motion(i);
-    const Rect a = before.posedBounds(box, motion), b = after.posedBounds(box, motion);
+    const Rect a = before.coverage(box, motion), b = after.coverage(box, motion);
     left = std::min({left, a.x, b.x});
     top = std::min({top, a.y, b.y});
     right = std::max({right, a.x + a.w, b.x + b.w});
@@ -296,9 +451,51 @@ Rect motionDamage(const RigScene& scene, Rect canvas, RigPose first, RigPose nex
   return {left, top, std::max(0, right - left), std::max(0, bottom - top)};
 }
 
+Rect waveDamage(Rect canvas, const WaveFrame& wave) {
+  if (!wave.hand) return {};
+  float left = canvas.w, top = canvas.h, right = 0, bottom = 0;
+  for (unsigned i = 0; i < WaveLayerCount; ++i) {
+    const auto& layer = wave.hand->layers[i];
+    if (!layer.pixels || (i == PropCover && !wave.coverOpacity)) continue;
+    for (const auto& p : waveQuad(wave, layer, i)) {
+      left = std::min(left, p.x);
+      top = std::min(top, p.y);
+      right = std::max(right, p.x);
+      bottom = std::max(bottom, p.y);
+    }
+  }
+  const int x = std::max(0, (int(std::floor(left)) - 1) & ~1);
+  const int y = std::max(0, (int(std::floor(top)) - 1) & ~1);
+  const int endX = std::min(canvas.w, (int(std::ceil(right)) + 2) & ~1);
+  const int endY = std::min(canvas.h, (int(std::ceil(bottom)) + 2) & ~1);
+  return {x, y, std::max(0, endX - x), std::max(0, endY - y)};
+}
+
+Rect stageFaceDamage(const RigScene& scene, Rect canvas, RigPose pose, RigTransform transform,
+                     StageFaceArt art) {
+  if (!art.record) return {};
+  const Geometry geometry(scene, pose, transform);
+  int left = canvas.w, top = canvas.h, right = 0, bottom = 0;
+  for (unsigned i = 0; i < scene.layerCount(); ++i) {
+    const RigLayer layer = scene.layer(i);
+    const StagePart part = art.part(layer.group);
+    if (!part.pixels) continue;
+    const Rect box = stageQuadBounds(posedStagePart(layer, geometry, art, part, pose));
+    left = std::min(left, box.x);
+    top = std::min(top, box.y);
+    right = std::max(right, box.x + box.w);
+    bottom = std::max(bottom, box.y + box.h);
+  }
+  const int x = std::max(0, (left - 1) & ~1), y = std::max(0, (top - 1) & ~1);
+  const int endX = std::min(canvas.w, (right + 2) & ~1);
+  const int endY = std::min(canvas.h, (bottom + 2) & ~1);
+  return {x, y, std::max(0, endX - x), std::max(0, endY - y)};
+}
+
 void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, uint8_t* stencil,
              const uint16_t* features, unsigned expression, unsigned browOverlay, RigPose pose,
-             int firstBufferRow, uint16_t background) {
+             int firstBufferRow, uint16_t background, RigTransform transform, const WaveFrame& wave,
+             StageFaceArt stage) {
   const int clipBottom = clip.y + clip.h;
   for (int y = clip.y; y < clipBottom; ++y) {
     const size_t offset = (y - firstBufferRow) * canvas.w + clip.x;
@@ -306,19 +503,48 @@ void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, ui
     std::memset(stencil + offset, 0, clip.w);
   }
 
-  const Geometry geometry(scene, pose);
+  const Geometry geometry(scene, pose, transform);
+  unsigned tearLayers[] = {scene.layerCount(), scene.layerCount()};
+  const bool addTears = pose.stageTears && (!stage.record || !stage.hasPaintedTears());
   for (unsigned i = 0; i < scene.layerCount(); ++i) {
     const RigLayer layer = scene.layer(i);
-    const Rect support = geometry.posedBounds(scene.bounds(i), layer.motion);
-    if ((layer.expressions & (1U << expression)) == 0 ||
-        ((layer.flags & BrowOverlay) && browOverlay == 0) || !overlaps(support, clip)) continue;
+    if (!(layer.expressions & (1U << expression))) continue;
+    if (addTears && (layer.group == 2 || layer.group == 3))
+      tearLayers[layer.group - 2] = i;
+    if (const StagePart part = stage.part(layer.group); part.pixels) {
+      const unsigned overlay = stage.browOpacity();
+      if ((layer.flags & BrowOverlay) && !overlay) continue;
+      const auto quad = posedStagePart(layer, geometry, stage, part, pose);
+      if (!overlaps(stageQuadBounds(quad), clip)) continue;
+      const auto draw = [&](auto flags) {
+        const Rasterizer<decltype(flags)::value> raster{clip, canvas.w, firstBufferRow, output, stencil,
+            stage.palette, part.pixels, part.width, part.height, overlay, nullptr, 0, true};
+        raster.triangle(quad[0], quad[1], quad[2]);
+        raster.triangle(quad[1], quad[3], quad[2]);
+      };
+      if (layer.flags & BrowOverlay) draw(std::integral_constant<unsigned, BrowOverlay>{});
+      else if ((layer.flags & ClippedToFace) && !stage.mouthOutsideFace())
+        draw(std::integral_constant<unsigned, ClippedToFace>{});
+      else draw(std::integral_constant<unsigned, 0>{});
+      continue;
+    }
+    const Rect support = geometry.coverage(scene.bounds(i), layer.motion);
+    if (((layer.flags & BrowOverlay) && browOverlay == 0) || !overlaps(support, clip)) continue;
     const auto* texture = layer.group ? scene.feature(layer, features, variant(layer.group, pose)) : layer.texture;
     const unsigned blendFlags = layer.flags & ~LinearSampling;
-    const bool linear = layer.flags & LinearSampling;
+    const bool linear = (layer.flags & LinearSampling) != 0;
+    if (layer.group == 1 && blendFlags == ClippedToFace && pose.mouthRelax &&
+        pose.mouth > 0 && pose.mouth <= kMouthCount) {
+      drawLayer(layer, geometry, Rasterizer<ClippedToFace, true>{
+          clip, canvas.w, firstBufferRow, output, stencil, scene.palette(), texture, layer.width,
+          layer.height, browOverlay, scene.feature(layer, features, pose.mouth - 1),
+          std::min<unsigned>(pose.mouthRelax, 32), linear});
+      continue;
+    }
     const auto draw = [&](auto flags) {
       constexpr unsigned mode = decltype(flags)::value;
       drawLayer(layer, geometry, Rasterizer<mode>{clip, canvas.w, firstBufferRow, output, stencil, scene.palette(),
-                                                texture, layer.width, layer.height, browOverlay, linear});
+                                                texture, layer.width, layer.height, browOverlay, nullptr, 0, linear});
     };
     using NoFlags = std::integral_constant<unsigned, 0>;
     switch (blendFlags) {
@@ -328,6 +554,30 @@ void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, ui
       case BrowOverlay: draw(std::integral_constant<unsigned, BrowOverlay>{}); break;
       default: draw(NoFlags{}); break;
     }
+    if (pose.stageTint && blendFlags == FaceStencil)
+      shadeStageFace(clip, support, pose.stageTint, canvas.w, firstBufferRow, output, stencil);
+  }
+  for (const auto i : tearLayers) {
+    if (i < scene.layerCount())
+      drawStageTear(scene.layer(i), geometry, clip, pose.stageTears, pose.stageTearPhase,
+                    canvas.w, firstBufferRow, output, stencil);
+  }
+
+  if (wave.hand) {
+    const auto drawOverlay = [&](unsigned i, auto flags) {
+      const auto& layer = wave.hand->layers[i];
+      if (!layer.pixels) return;
+      const auto quad = waveQuad(wave, layer, i);
+      const Rasterizer<decltype(flags)::value> draw{clip, canvas.w, firstBufferRow, output, stencil,
+          wave.hand->palette, layer.pixels, unsigned(layer.width), unsigned(layer.height),
+          wave.coverOpacity, nullptr, 0, true};
+      draw.triangle(quad[0], quad[1], quad[2]);
+      draw.triangle(quad[1], quad[3], quad[2]);
+    };
+    // The cover uses the same opacity weighting as the brow highlight layer.
+    if (wave.coverOpacity) drawOverlay(PropCover, std::integral_constant<unsigned, BrowOverlay>{});
+    for (unsigned i = SleeveBack; i <= Cuff; ++i)
+      drawOverlay(i, std::integral_constant<unsigned, 0>{});
   }
 
   const int fade = canvas.h / 9;
@@ -345,7 +595,7 @@ void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, ui
 }
 
 Rect eyeDamage(const RigScene& scene, Rect canvas, RigPose pose) {
-  const Geometry geometry(scene, pose);
+  const Geometry geometry(scene, pose, {});
   float left = canvas.w, top = canvas.h, right = 0, bottom = 0;
   for (unsigned i = 0; i < scene.layerCount(); ++i) {
     const RigLayer layer = scene.layer(i);

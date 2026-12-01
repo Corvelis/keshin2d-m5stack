@@ -1,6 +1,9 @@
 #pragma once
 
+#include "Character.h"
 #include "RigPack.h"
+#include "StageFacePack.h"
+#include "WavePack.h"
 
 namespace keshin2d {
 
@@ -15,15 +18,35 @@ struct RigPose {
   float roll = 0;
   float lift = 0;
   float sway = 0;
+  uint8_t mouthRelax = 0;  // Blend toward the adjacent smaller opening, out of 32.
+  int8_t stageTint = 0;     // Negative shades the brow, positive warms the lower face.
+  uint8_t stageTears = 0;   // Opacity out of 32.
+  uint8_t stageTearPhase = 0;
+  StageFace stageFace = StageFace::None;
+  int8_t stageMouthFlex = 0;  // Change in height as a fraction of 64.
 };
 
-Rect motionDamage(const RigScene& scene, Rect canvas, RigPose first, RigPose next);
+struct RigTransform {
+  float scale = 1;
+  float x = 0, y = 0;
+
+};
+
+inline bool operator==(RigTransform a, RigTransform b) {
+  return a.scale == b.scale && a.x == b.x && a.y == b.y;
+}
+
+Rect motionDamage(const RigScene& scene, Rect canvas, RigPose first, RigPose next, RigTransform transform = {});
+Rect waveDamage(Rect canvas, const WaveFrame& wave);
+Rect stageFaceDamage(const RigScene& scene, Rect canvas, RigPose pose, RigTransform transform,
+                     StageFaceArt art);
 
 // Rasterize each textured part in the model's original draw order. The
 // caller owns a full RGB565 image and a one-byte-per-pixel stencil.
 void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, uint8_t* stencil,
              const uint16_t* features, unsigned expression, unsigned browOverlay, RigPose pose,
-             int firstBufferRow = 0, uint16_t background = kRigBackground);
+             int firstBufferRow = 0, uint16_t background = kRigBackground, RigTransform transform = {},
+             const WaveFrame& wave = {}, StageFaceArt stage = {});
 
 Rect eyeDamage(const RigScene& scene, Rect canvas, RigPose pose);
 

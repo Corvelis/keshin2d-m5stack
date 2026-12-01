@@ -4,7 +4,7 @@ This firmware ports Keshin2D's 2D character rendering to the M5Stack StopWatch a
 
 [日本語](README.md) | English
 
-Try the automatic demo, finger tracking, and 22 expressions with the included Chiwa and Airogu characters.
+Chiwa and Airogu support the automatic demo, finger tracking, 22 expressions, and eight acting performances.
 
 ## Hardware demos
 
@@ -21,6 +21,8 @@ https://github.com/user-attachments/assets/a6cf421d-e6f2-438d-8b21-0504b7ee95ce
 Download the prebuilt firmware for StopWatch or CoreS3 and follow the flashing instructions. [GitHub Releases](https://github.com/Corvelis/keshin2d-m5stack/releases)
 
 ### Build and flash from source
+
+Build from source using these steps to try the acting performances.
 
 1. Install PlatformIO Core. [Installation guide](https://docs.platformio.org/en/latest/core/installation/index.html)
 2. Download this repository and open a terminal in the project folder.
@@ -39,11 +41,15 @@ Chiwa starts in Demo mode. Touch the character to enter Live mode. The head and 
 
 | Action | Touchscreen | StopWatch buttons | StackChan rear sensor |
 | --- | --- | --- | --- |
-| Switch between Demo and Live | Tap the left `Demo` / `Live` button | Press the yellow button once | — |
+| Switch between Demo and Live | Tap the left `Demo` / `Live` button | Press the yellow button briefly | — |
 | Change the expression | Tap the right `Face` / expression button | Press the blue button once | — |
 | Switch characters | Hold the right `Face` / expression button | Press the blue button twice quickly | Tap once |
 
 Changing the expression enters Live mode. You can switch characters in either mode.
+
+### Acting performances
+
+Hold the on-screen `Demo` / `Live` button or the yellow button on the StopWatch to open `Acts`. Tap a performance to play it. The previous mode resumes when it ends. Touch the character to interrupt the performance and switch to finger tracking. [Source of the performances (Keshin2D Lab)](https://github.com/rotejin/Keshin2D-lab)
 
 ## License
 

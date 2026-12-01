@@ -1,0 +1,262 @@
+{
+  "faces": {
+    "chiwa": {
+      "cry": {
+        "brow_opacity": 0,
+        "mouth_outside_face": false,
+        "painted_tears": true,
+        "parts": {
+          "mouth": {
+            "source": [1, 1, 82, 38],
+            "placement": [2112, 3320, 896, 408]
+          },
+          "eye_right": {
+            "source": [83, 1, 144, 55],
+            "placement": [1496, 2576, 952, 848]
+          },
+          "eye_left": {
+            "source": [145, 1, 206, 55],
+            "placement": [2696, 2568, 960, 840]
+          },
+          "brow_right": {
+            "source": [207, 1, 248, 12],
+            "placement": [1760, 2416, 648, 176]
+          },
+          "brow_left": {
+            "source": [249, 1, 290, 12],
+            "placement": [2680, 2416, 648, 176]
+          }
+        }
+      },
+      "astonished": {
+        "brow_opacity": 0,
+        "mouth_outside_face": true,
+        "painted_tears": false,
+        "parts": {
+          "mouth": {
+            "source": [291, 1, 369, 54],
+            "placement": [2128, 3336, 856, 584]
+          },
+          "eye_right": {
+            "source": [370, 1, 432, 46],
+            "placement": [1472, 2536, 968, 712]
+          },
+          "eye_left": {
+            "source": [1, 56, 64, 101],
+            "placement": [2696, 2536, 992, 704]
+          },
+          "brow_right": {
+            "source": [65, 56, 107, 66],
+            "placement": [1752, 2376, 656, 152]
+          },
+          "brow_left": {
+            "source": [108, 56, 150, 66],
+            "placement": [2680, 2376, 656, 152]
+          }
+        }
+      },
+      "clench": {
+        "brow_opacity": 29,
+        "mouth_outside_face": false,
+        "painted_tears": false,
+        "parts": {
+          "mouth": {
+            "source": [151, 56, 189, 74],
+            "placement": [2360, 3336, 416, 200]
+          },
+          "eye_right": {
+            "source": [190, 56, 241, 87],
+            "placement": [1616, 2664, 800, 480]
+          },
+          "eye_left": {
+            "source": [242, 56, 292, 87],
+            "placement": [2736, 2656, 792, 480]
+          },
+          "brow_right": {
+            "source": [293, 56, 330, 78],
+            "placement": [1768, 2360, 576, 352]
+          },
+          "brow_left": {
+            "source": [331, 56, 367, 78],
+            "placement": [2752, 2360, 568, 352]
+          }
+        }
+      },
+      "shout": {
+        "brow_opacity": 29,
+        "mouth_outside_face": true,
+        "painted_tears": false,
+        "parts": {
+          "mouth": {
+            "source": [368, 56, 446, 109],
+            "placement": [2128, 3232, 856, 584]
+          },
+          "eye_right": {
+            "source": [1, 110, 69, 153],
+            "placement": [1592, 2632, 832, 528]
+          },
+          "eye_left": {
+            "source": [70, 110, 137, 153],
+            "placement": [2728, 2624, 824, 528]
+          },
+          "brow_right": {
+            "source": [138, 110, 175, 133],
+            "placement": [1768, 2352, 576, 360]
+          },
+          "brow_left": {
+            "source": [176, 110, 212, 132],
+            "placement": [2752, 2352, 568, 352]
+          }
+        }
+      },
+      "huff": {
+        "brow_opacity": 29,
+        "mouth_outside_face": false,
+        "painted_tears": false,
+        "parts": {
+          "mouth": {
+            "source": [213, 110, 248, 118],
+            "placement": [2376, 3424, 384, 88]
+          },
+          "eye_right": {
+            "source": [249, 110, 299, 134],
+            "placement": [1608, 2720, 792, 384]
+          },
+          "eye_left": {
+            "source": [300, 110, 350, 134],
+            "placement": [2752, 2720, 792, 376]
+          },
+          "brow_right": {
+            "source": [351, 110, 389, 130],
+            "placement": [1760, 2376, 600, 312]
+          },
+          "brow_left": {
+            "source": [390, 110, 428, 130],
+            "placement": [2736, 2376, 600, 312]
+          }
+        }
+      }
+    },
+    "airogu": {
+      "cry": {
+        "brow_opacity": 0,
+        "mouth_outside_face": false,
+        "painted_tears": false,
+        "parts": {
+          "mouth": {
+            "source": [1, 154, 63, 178],
+            "placement": [2328, 2800, 680, 264]
+          },
+          "eye_right": {
+            "source": [64, 154, 100, 185],
+            "placement": [1768, 2328, 560, 480]
+          },
+          "eye_left": {
+            "source": [101, 154, 138, 184],
+            "placement": [2904, 2224, 584, 464]
+          },
+          "brow_right": {
+            "source": [139, 154, 162, 170],
+            "placement": [1824, 1816, 368, 256]
+          },
+          "brow_left": {
+            "source": [163, 154, 189, 166],
+            "placement": [2896, 1712, 400, 192]
+          }
+        }
+      },
+      "astonished": {
+        "brow_opacity": 0,
+        "mouth_outside_face": false,
+        "painted_tears": false,
+        "parts": {
+          "mouth": {
+            "source": [190, 154, 236, 182],
+            "placement": [2424, 2792, 504, 312]
+          },
+          "eye_right": {
+            "source": [237, 154, 274, 192],
+            "placement": [1760, 2240, 576, 600]
+          },
+          "eye_left": {
+            "source": [275, 154, 314, 192],
+            "placement": [2896, 2128, 608, 600]
+          },
+          "brow_right": {
+            "source": [315, 154, 340, 168],
+            "placement": [1808, 1800, 392, 224]
+          },
+          "brow_left": {
+            "source": [341, 154, 367, 165],
+            "placement": [2904, 1688, 400, 168]
+          }
+        }
+      },
+      "shout": {
+        "brow_opacity": 19,
+        "mouth_outside_face": false,
+        "painted_tears": false,
+        "parts": {
+          "mouth": {
+            "source": [368, 154, 426, 179],
+            "placement": [2352, 2808, 640, 280]
+          },
+          "eye_right": {
+            "source": [1, 193, 37, 221],
+            "placement": [1768, 2368, 568, 440]
+          },
+          "eye_left": {
+            "source": [38, 193, 75, 223],
+            "placement": [2904, 2224, 584, 464]
+          },
+          "brow_right": {
+            "source": [76, 193, 102, 203],
+            "placement": [1784, 1880, 408, 152]
+          },
+          "brow_left": {
+            "source": [103, 193, 129, 205],
+            "placement": [2920, 1744, 400, 192]
+          }
+        }
+      }
+    }
+  },
+  "hands": {
+    "chiwa": {
+      "elbow": [776, 1000],
+      "wrist": [9, -109],
+      "layers": {
+        "sleeve_back": {
+          "source": [130, 193, 198, 318],
+          "offset": [-28, -116]
+        },
+        "palm": {
+          "source": [199, 193, 255, 265],
+          "offset": [-18, -56]
+        },
+        "cuff": {
+          "source": [256, 193, 324, 312],
+          "offset": [-28, -110]
+        }
+      }
+    },
+    "airogu": {
+      "elbow": [714, 980],
+      "wrist": [7, -77],
+      "layers": {
+        "sleeve_back": {
+          "source": [325, 193, 377, 274],
+          "offset": [-24, -79]
+        },
+        "palm": {
+          "source": [378, 193, 442, 252],
+          "offset": [-31, -57]
+        },
+        "prop_cover": {
+          "source": [1, 319, 46, 375],
+          "offset": [194, 259]
+        }
+      }
+    }
+  }
+}

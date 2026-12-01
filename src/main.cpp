@@ -13,6 +13,7 @@
 #include "LiveMotion.h"
 #include "RearTouch.h"
 #include "RigRenderer.h"
+#include "StageAction.h"
 
 #if STACKCHAN_DEVICE_STOPWATCH
 #define KESHIN2D_BOARD_ASSET "stopwatch_bin"
@@ -23,22 +24,28 @@ extern const uint8_t chiwaStart[] asm("_binary_assets_chiwa_" KESHIN2D_BOARD_ASS
 extern const uint8_t chiwaEnd[] asm("_binary_assets_chiwa_" KESHIN2D_BOARD_ASSET "_end");
 extern const uint8_t airoguStart[] asm("_binary_assets_airogu_airogu_" KESHIN2D_BOARD_ASSET "_start");
 extern const uint8_t airoguEnd[] asm("_binary_assets_airogu_airogu_" KESHIN2D_BOARD_ASSET "_end");
+extern const uint8_t stageStart[] asm("_binary_assets_stage_stage_" KESHIN2D_BOARD_ASSET "_start");
+extern const uint8_t stageEnd[] asm("_binary_assets_stage_stage_" KESHIN2D_BOARD_ASSET "_end");
+extern const uint8_t waveStart[] asm("_binary_assets_stage_wave_" KESHIN2D_BOARD_ASSET "_start");
+extern const uint8_t waveEnd[] asm("_binary_assets_stage_wave_" KESHIN2D_BOARD_ASSET "_end");
 #undef KESHIN2D_BOARD_ASSET
 
 namespace {
 using namespace keshin2d;
 
-struct Character {
+struct CharacterAssets {
   const char* name;
   const uint8_t* start;
   const uint8_t* end;
   TouchMotion motion;
 };
 
-const Character characters[] = {
+const CharacterAssets characters[] = {
     {"chiwa", chiwaStart, chiwaEnd, kDefaultTouchMotion},
     {"airogu", airoguStart, airoguEnd, kAiroguTouchMotion},
 };
+
+static_assert(std::size(characters) == kCharacterCount);
 
 constexpr uint32_t kBackground = 0x10111a;
 constexpr uint32_t kText = 0xf2eff9;
@@ -49,6 +56,7 @@ constexpr int kButtonGap = 8;
 constexpr int kButtonHeight = 26;
 constexpr unsigned kLiveFps = STACKCHAN_DEVICE_STOPWATCH ? 30 : 60;
 constexpr unsigned kDemoFps = 30;
+constexpr unsigned kStageFps = 30;
 #if !STACKCHAN_DEVICE_STOPWATCH
 constexpr unsigned kDmaBytes = 8192;
 uint8_t* dma = nullptr;
@@ -90,6 +98,12 @@ int64_t modeStartedUs = 0;
 int64_t lastDemoUpdateUs = 0;
 int64_t lastInputUs = 0;
 int64_t lastSlot = -1;
+StageFacePack stageFaces;
+WavePack stageHands;
+bool stageReady = false;
+bool stageMenu = false;
+StageAction activeStage = StageAction::None;
+StageFrame drawnStage{};
 
 struct Measurements {
   int64_t beganUs = 0;
@@ -143,12 +157,12 @@ bool inflate(tinfl_decompressor& inflater, const uint8_t* data, size_t inputByte
   return status == TINFL_STATUS_DONE && outputBytes == length;
 }
 
-bool openPack(const Character& character) {
+bool openPack(const CharacterAssets& character) {
   return pack.begin(character.start, uintptr_t(character.end) - uintptr_t(character.start)) &&
          rigPack.begin(pack);
 }
 
-bool decodeScene(const Character& character) {
+bool decodeScene(const CharacterAssets& character) {
   return openPack(character) && pack.canvas() == canvas &&
          rigPack.decodedSize() <= modelCapacity &&
          inflate(*inflater, rigPack.compressed(), rigPack.compressedSize(),
@@ -179,6 +193,38 @@ bool reserveStorage() {
   faceStencil = workspace + canvas.bytes();
   allFeatures = reinterpret_cast<uint16_t*>(workspace + frameAndStencil);
   return true;
+}
+
+template <typename Pack>
+uint8_t* loadStagePack(const uint8_t* data, size_t size, size_t decoded, Pack& pack) {
+  if (!decoded) return nullptr;
+  auto* pixels = static_cast<uint8_t*>(heap_caps_malloc(decoded, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!pixels) return nullptr;
+  if (inflate(*inflater, data + 8, size - 8, pixels, decoded) && pack.begin(pixels, decoded)) {
+    return pixels;
+  }
+  free(pixels);
+  return nullptr;
+}
+
+bool loadStageAssets() {
+  const size_t faceSize = uintptr_t(stageEnd) - uintptr_t(stageStart);
+  const size_t handSize = uintptr_t(waveEnd) - uintptr_t(waveStart);
+  const size_t faceBytes = stageFaceDecodedBytes(stageStart, faceSize);
+  const size_t handBytes = waveDecodedBytes(waveStart, handSize);
+  auto* faces = loadStagePack(stageStart, faceSize, faceBytes, stageFaces);
+  auto* hands = loadStagePack(waveStart, handSize, handBytes, stageHands);
+  if (faces && hands) {
+    Serial.printf("[keshin2d] acts=%u stage_psram=%u\n",
+                  kStageActionCount, unsigned(faceBytes + handBytes));
+    return true;
+  }
+  stageFaces = {};
+  stageHands = {};
+  free(faces);
+  free(hands);
+  Serial.println("[keshin2d] stage assets unavailable");
+  return false;
 }
 
 bool loadCharacter(unsigned index) {
@@ -265,6 +311,9 @@ struct RenderJob {
   const uint16_t* features;
   unsigned expression;
   unsigned overlay;
+  RigTransform camera;
+  WaveFrame wave;
+  StageFaceArt stage;
 };
 
 RenderJob upperJob{};
@@ -272,7 +321,8 @@ RenderJob upperJob{};
 void renderTile(const RenderJob& job, uint8_t* tile) {
   if (!tile) {
     drawRig(scene, canvas, job.clip, liveFrame, faceStencil,
-            job.features, job.expression, job.overlay, job.pose);
+            job.features, job.expression, job.overlay, job.pose, 0, kRigBackground,
+            job.camera, job.wave, job.stage);
     return;
   }
   auto* pixels = reinterpret_cast<uint16_t*>(tile);
@@ -281,7 +331,8 @@ void renderTile(const RenderJob& job, uint8_t* tile) {
   for (int y = clip.y; y < clip.y + clip.h; y += kTileRows) {
     const int h = std::min(kTileRows, clip.y + clip.h - y);
     const Rect band{clip.x, y, clip.w, h};
-    drawRig(scene, canvas, band, pixels, mask, job.features, job.expression, job.overlay, job.pose, y);
+    drawRig(scene, canvas, band, pixels, mask, job.features, job.expression, job.overlay, job.pose,
+            y, kRigBackground, job.camera, job.wave, job.stage);
     if (clip.w == canvas.w) {
       std::memcpy(liveFrame + y * canvas.w, pixels, size_t(h) * canvas.w * 2);
     } else {
@@ -301,11 +352,12 @@ void renderWorker(void*) {
   }
 }
 
-void paintPose(RigPose pose, Rect clip, unsigned expression) {
+void paintPose(RigPose pose, Rect clip, unsigned expression, RigTransform camera = {},
+               const WaveFrame& wave = {}, StageFaceArt stage = {}) {
   if (clip.w <= 0 || clip.h <= 0) return;
   const unsigned overlay = rigPack.expression(expression).browOverlay;
   const auto* face = allFeatures + expression * (scene.featureBytes() / 2);
-  RenderJob job{pose, clip, face, expression, overlay};
+  RenderJob job{pose, clip, face, expression, overlay, camera, wave, stage};
   if (renderTask && clip.h >= canvas.h / 2) {
     // Both cores render to disjoint scanlines of the same framebuffer.
     const int upperHeight = std::clamp((canvas.h * 45 / 100) - clip.y, 2, std::min(clip.h - 2, kTileRows)) & ~1;
@@ -322,7 +374,21 @@ void paintPose(RigPose pose, Rect clip, unsigned expression) {
   paint(clip, reinterpret_cast<const uint8_t*>(liveFrame), canvas.w, clip.x, clip.y);
 }
 
+void finishStage(int64_t nowUs, bool completed) {
+  if (activeStage == StageAction::None) return;
+  const auto& info = kStageActions[unsigned(activeStage)];
+  const auto elapsedUs = std::max<int64_t>(1, nowUs - modeStartedUs);
+  const auto average = metrics.count ? unsigned(metrics.totalUs / metrics.count) : 0;
+  Serial.printf("[keshin2d] act=%s result=%s frames=%u fps=%.1f draw_avg_us=%u "
+                "draw_max_us=%u skipped=%u\n",
+                info.id, completed ? "complete" : "interrupted", unsigned(metrics.count),
+                metrics.count * 1000000.0f / elapsedUs, average,
+                unsigned(metrics.maxDurationUs), unsigned(metrics.skipped));
+  activeStage = StageAction::None;
+}
+
 void changeMode(bool useLive) {
+  finishStage(esp_timer_get_time(), false);
   live = useLive;
   trackedTouch = false;
   completeDemos = 0;
@@ -386,7 +452,7 @@ void updateLive(int64_t nowUs, bool faceChanged = false) {
 void cycleExpression() {
   const int64_t startedUs = esp_timer_get_time();
   expressionIndex = (expressionIndex + 1) % rigPack.count();
-  if (live) {
+  if (live && activeStage == StageAction::None) {
     updateLive(esp_timer_get_time(), true);
     paintControl();
   } else {
@@ -421,11 +487,80 @@ bool rearTapped(uint32_t nowMs) {
 }
 #endif
 
-bool hitButton(const m5::Touch_Class::touch_detail_t& touch, int x) {
-  return touch.base_x >= x && touch.base_x < x + kButtonWidth &&
-         touch.x >= x && touch.x < x + kButtonWidth &&
-         touch.base_y >= buttonY && touch.base_y < buttonY + kButtonHeight &&
-         touch.y >= buttonY && touch.y < buttonY + kButtonHeight;
+void updateStage(int64_t nowUs) {
+  const auto elapsedMs = uint32_t((nowUs - modeStartedUs) / 1000);
+  const auto character = static_cast<Character>(characterIndex);
+  const auto frame = stageFrame(activeStage, elapsedMs, canvas, {{}, live ? expressionIndex : 0},
+                                stageHands.hand(character), character);
+  const auto art = stageFaces.face(character, frame.face.rig.stageFace);
+  const auto previousArt = stageFaces.face(character, drawnStage.face.rig.stageFace);
+  const Rect clip = lastSlot < 0 ? canvas : stageDamage(scene, canvas, drawnStage, frame, previousArt, art);
+  if (clip.w && clip.h) {
+    paintPose(frame.face.rig, clip, frame.face.expression, frame.camera, frame.wave, art);
+    metrics.note(nowUs, true);
+  }
+  drawnStage = frame;
+}
+
+Rect stageButton(unsigned index) {
+  constexpr unsigned columns = 3;
+  constexpr int gap = 7;
+  auto& lcd = M5.Display;
+  const int menuWidth = std::min(330, lcd.width() - (STACKCHAN_DEVICE_STOPWATCH ? 90 : 32));
+  const int itemWidth = (menuWidth - 2 * gap) / columns;
+  const unsigned row = index / columns;
+  const int count = int(std::min(columns, kStageActionCount - row * columns));
+  const int rowWidth = count * itemWidth + (count - 1) * gap;
+  return {(lcd.width() - rowWidth) / 2 + int(index % columns) * (itemWidth + gap),
+          lcd.height() / 2 - 67 + int(row) * 43, itemWidth, 35};
+}
+
+Rect stageBack() {
+  auto& lcd = M5.Display;
+  return {(lcd.width() - 100) / 2, lcd.height() / 2 + 69, 100, 31};
+}
+
+void drawStageButton(Rect box, const char* label) {
+  auto& lcd = M5.Display;
+  lcd.fillRoundRect(box.x, box.y, box.w, box.h, 8, kButton);
+  lcd.setTextColor(kText, kButton);
+  lcd.drawCenterString(label, box.x + box.w / 2, box.y + (box.h - lcd.fontHeight()) / 2);
+}
+
+void showStageMenu() {
+  finishStage(esp_timer_get_time(), false);
+  stageMenu = true;
+  trackedTouch = false;
+  auto& lcd = M5.Display;
+  lcd.startWrite();
+  lcd.fillScreen(kBackground);
+  lcd.setFont(&fonts::Font2);
+  lcd.setTextColor(kText, kBackground);
+  lcd.drawCenterString("Acts", lcd.width() / 2, lcd.height() / 2 - 103);
+  for (unsigned i = 0; i < kStageActionCount; ++i) {
+    drawStageButton(stageButton(i), kStageActions[i + 1].label);
+  }
+  drawStageButton(stageBack(), "Back");
+  lcd.endWrite();
+}
+
+void startStage(StageAction action) {
+  stageMenu = false;
+  activeStage = action;
+  M5.Display.fillScreen(kBackground);
+  paintControl();
+  modeStartedUs = esp_timer_get_time();
+  lastSlot = -1;
+  metrics = {modeStartedUs};
+  Serial.printf("[keshin2d] act=%s character=%s\n",
+                kStageActions[unsigned(action)].id, characters[characterIndex].name);
+}
+
+bool hit(const m5::Touch_Class::touch_detail_t& touch, Rect box) {
+  const auto inside = [box](int x, int y) {
+    return x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
+  };
+  return inside(touch.base_x, touch.base_y) && inside(touch.x, touch.y);
 }
 
 void pollInput(int64_t nowUs) {
@@ -433,8 +568,25 @@ void pollInput(int64_t nowUs) {
   lastInputUs = nowUs;
   M5.update();
   const auto touch = M5.Touch.getDetail();
-  const bool overMode = hitButton(touch, buttonX);
-  const bool overFace = hitButton(touch, faceButtonX);
+  const bool modeClicked = STACKCHAN_DEVICE_STOPWATCH && M5.BtnA.wasClicked();
+  const bool modeHeld = STACKCHAN_DEVICE_STOPWATCH && M5.BtnA.wasHold();
+  if (stageMenu) {
+    const bool clicked = touch.wasClicked();
+    if (modeClicked || (clicked && hit(touch, stageBack()))) {
+      stageMenu = false;
+      M5.Display.fillScreen(kBackground);
+      changeMode(live);
+    } else if (clicked) {
+      for (unsigned i = 0; i < kStageActionCount; ++i) {
+        if (!hit(touch, stageButton(i))) continue;
+        startStage(StageAction(i + 1));
+        break;
+      }
+    }
+    return;
+  }
+  const bool overMode = hit(touch, {buttonX, buttonY, kButtonWidth, kButtonHeight});
+  const bool overFace = hit(touch, {faceButtonX, buttonY, kButtonWidth, kButtonHeight});
 #if STACKCHAN_DEVICE_STOPWATCH
   const bool selectCharacter = M5.BtnB.wasDoubleClicked();
   const bool nextExpression = M5.BtnB.wasSingleClicked();
@@ -450,14 +602,18 @@ void pollInput(int64_t nowUs) {
     cycleExpression();
     return;
   }
-  if ((overMode && touch.wasClicked()) || (STACKCHAN_DEVICE_STOPWATCH && M5.BtnA.wasPressed())) {
+  if (stageReady && (modeHeld || (overMode && touch.wasHold()))) {
+    showStageMenu();
+    return;
+  }
+  if ((overMode && touch.wasClicked()) || modeClicked) {
     changeMode(!live);
     return;
   }
   const bool onAvatar = touch.base_x >= originX && touch.base_x < originX + canvas.w &&
                         touch.base_y >= originY && touch.base_y < originY + canvas.h;
   trackedTouch = M5.Touch.getCount() && touch.isPressed() && onAvatar;
-  if (trackedTouch && !live) {
+  if (trackedTouch && (!live || activeStage != StageAction::None)) {
     changeMode(true);
     trackedTouch = true;
   }
@@ -480,6 +636,7 @@ void setup() {
   config.internal_mic = false;
   M5.begin(config);
 #if STACKCHAN_DEVICE_STOPWATCH
+  M5.BtnA.setHoldThresh(500);
   M5.BtnB.setHoldThresh(330);
 #endif
   M5.Display.setRotation(STACKCHAN_DEVICE_STOPWATCH ? 0 : 1);
@@ -514,6 +671,7 @@ void setup() {
     errorScreen("Unable to load live poses");
     return;
   }
+  stageReady = loadStageAssets();
   Serial.printf("[keshin2d] demo_keys=%u rate=%u duration_ms=%u\n",
                 pack.keyCount(), pack.sampleRate(), unsigned(pack.durationUs() / 1000));
   renderDone = xSemaphoreCreateBinaryStatic(&renderDoneStorage);
@@ -548,16 +706,30 @@ void loop() {
   }
   pollInput(esp_timer_get_time());
   const int64_t nowUs = esp_timer_get_time();
-  const int64_t slot = (nowUs - modeStartedUs) * (live ? kLiveFps : kDemoFps) / 1000000;
+  if (stageMenu) {
+    delay(1);
+    return;
+  }
+
+  const bool acting = activeStage != StageAction::None;
+  if (acting && (nowUs - modeStartedUs) / 1000 >= stageDuration(activeStage)) {
+    finishStage(nowUs, true);
+    changeMode(live);
+    return;
+  }
+  const unsigned fps = acting ? kStageFps : (live ? kLiveFps : kDemoFps);
+  const int64_t slot = (nowUs - modeStartedUs) * fps / 1000000;
   if (slot > lastSlot) {
     if (slot > lastSlot + 1) metrics.skipped += slot - lastSlot - 1;
-    if (live) {
+    if (acting) {
+      updateStage(nowUs);
+    } else if (live) {
       updateLive(nowUs);
     } else {
       updateDemo(nowUs);
     }
     lastSlot = slot;
   }
-  metrics.report(esp_timer_get_time());
+  if (!acting) metrics.report(esp_timer_get_time());
   delay(1);
 }
