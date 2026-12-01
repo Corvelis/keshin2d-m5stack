@@ -16,6 +16,16 @@ https://github.com/user-attachments/assets/d4d53458-e53c-4231-86b6-7841db7e10d1
 
 https://github.com/user-attachments/assets/a6cf421d-e6f2-438d-8b21-0504b7ee95ce
 
+### Acting demos
+
+**StackChan (CoreS3)**
+
+https://github.com/user-attachments/assets/87ced51a-f920-4d1c-af85-acd57f679e15
+
+**StopWatch**
+
+https://github.com/user-attachments/assets/13b0787f-9dc1-4b29-9b6e-ac7e75e74d23
+
 ## Supported devices and installation
 
 Download the prebuilt firmware for StopWatch or CoreS3 and follow the flashing instructions. [GitHub Releases](https://github.com/Corvelis/keshin2d-m5stack/releases)
