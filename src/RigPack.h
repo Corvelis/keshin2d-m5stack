@@ -20,7 +20,7 @@ public:
     decodedSize_ = read32(data_);
     compressedSize_ = read32(data_ + 4);
     count_ = read16(data_ + 8);
-    if (count_ != kExpressionCount || read16(data_ + 10) != 0 ||
+    if (count_ != kExpressionCount || read16(data_ + 10) != 2 ||
         decodedSize_ == 0 || decodedSize_ > 4 * 1024 * 1024) return false;
     const size_t table = kHeaderBytes + count_ * kEntryBytes;
     if (table > size || compressedSize_ == 0 || compressedSize_ > size - table) return false;
@@ -30,27 +30,44 @@ public:
       const uint8_t* p = entry(i);
       const size_t offset = read32(p + 16), length = read32(p + 20);
       if (p[0] == 0 || p[11] != 0 || read32(p + 12) > 32 ||
-          offset != expected || length == 0 || length > size - expected) return false;
+          offset != expected || length != kFrameRecordBytes || length > size - expected) return false;
       expected += length;
     }
-    return expected == size;
+    if (size - expected <= 9) return false;
+    atlas_ = data_ + expected;
+    atlasBytes_ = size - expected;
+    const size_t decoded = atlasDecodedSize();
+    if (!decoded || decoded > 5 * 1024 * 1024) return false;
+    for (unsigned i = 0; i < count_; ++i) {
+      if (!faceReadyBytes(i) || faceReadyBytes(i) > decoded) return false;
+    }
+    return true;
   }
 
   unsigned count() const { return count_; }
   const uint8_t* compressed() const { return compressed_; }
   size_t compressedSize() const { return compressedSize_; }
   size_t decodedSize() const { return decodedSize_; }
+  size_t atlasDecodedSize() const { return read32(atlas_); }
+  const uint8_t* atlasProperties() const { return atlas_ + 4; }
+  const uint8_t* atlasCompressed() const { return atlas_ + 9; }
+  size_t atlasCompressedSize() const { return atlasBytes_ - 9; }
+  size_t faceReadyBytes(unsigned index) const { return read32(data_ + read32(entry(index) + 16)); }
   RigExpression expression(unsigned i) const {
     const uint8_t* p = entry(i);
-    return {reinterpret_cast<const char*>(p), read32(p + 12), data_ + read32(p + 16), read32(p + 20)};
+    return {reinterpret_cast<const char*>(p), read32(p + 12), data_ + read32(p + 16) + 4,
+            read32(p + 20) - 4};
   }
 
 private:
   static constexpr size_t kHeaderBytes = 12;
   static constexpr size_t kEntryBytes = 24;
+  static constexpr size_t kFrameRecordBytes = (1 + 16 + 19 + 19 + 7 + 7) * 4;
   const uint8_t* entry(unsigned i) const { return data_ + kHeaderBytes + i * kEntryBytes; }
   const uint8_t* data_ = nullptr;
   const uint8_t* compressed_ = nullptr;
+  const uint8_t* atlas_ = nullptr;
+  size_t atlasBytes_ = 0;
   size_t decodedSize_ = 0, compressedSize_ = 0;
   unsigned count_ = 0;
 };
@@ -68,7 +85,8 @@ inline constexpr unsigned kTextureVariants[kRigGroups + 1] = {
 };
 
 enum RigLayerFlags : unsigned {
-  FaceStencil = 1, ClippedToFace = 2, Multiply = 4, BrowOverlay = 8, LinearSampling = 16
+  FaceStencil = 1, ClippedToFace = 2, Multiply = 4, BrowOverlay = 8, LinearSampling = 16,
+  HairTint = 32, HairOverlay = 64
 };
 enum RigMotion : unsigned { FixedPart, HeadPart, RearHair, HairTuft, Earring, AnchoredPart };
 
@@ -84,8 +102,8 @@ struct RigLayer {
 
 class RigScene {
 public:
-  bool begin(const uint8_t* data, size_t size) {
-    if (size < kHeaderBytes) return false;
+  bool begin(const uint8_t* data, size_t size, unsigned expressions = kExpressionCount) {
+    if (size < kHeaderBytes || !expressions || expressions > kExpressionCount) return false;
     data_ = data;
     layerCount_ = read32(data);
     paletteCount_ = read32(data + 4);
@@ -106,10 +124,11 @@ public:
       if (!w || !h || w > 512 || h > 512 || cols < 2 || cols > kMaxRigColumns ||
           rows < 2 || rows > kMaxRigColumns || group > kRigGroups ||
           read16(p + 10) > AnchoredPart) return false;
-      const unsigned blendFlags = flags & ~LinearSampling;
+      const unsigned blendFlags = flags & ~(LinearSampling | HairTint | HairOverlay);
       if (blendFlags != 0 && blendFlags != FaceStencil && blendFlags != ClippedToFace &&
           blendFlags != (ClippedToFace | Multiply) && blendFlags != BrowOverlay) return false;
       if ((flags & LinearSampling) && (!group || (blendFlags & (FaceStencil | Multiply)))) return false;
+      if ((flags & HairOverlay) && (group || blendFlags || !(flags & HairTint))) return false;
       const size_t texture = read32(p + 16), points = read32(p + 20);
       const size_t coordinates = size_t(cols) * rows * 2;
       const unsigned extra = read16(p + 10) == AnchoredPart ? 1 : 0;
@@ -117,7 +136,7 @@ public:
       const RigLayer part = layer(i);
       bool moving = false;
       bounds_[i] = meshBounds(part, moving);
-      moves_[i] = moving || part.motion != FixedPart || part.expressions != ((1U << kExpressionCount) - 1);
+      moves_[i] = moving || part.motion != FixedPart || part.expressions != ((1U << expressions) - 1);
       const size_t texels = size_t(w) * h;
       if (!group && !within(texture, texels * 2, payload, size)) return false;
       if (group) {
@@ -146,6 +165,24 @@ public:
   float pivotX() const { return pivotX_; }
   float pivotY() const { return pivotY_; }
   size_t featureBytes() const { return featureTexels_ * 2; }
+  bool copyFeatures(RigExpression expression, const uint8_t* atlas, size_t size, uint16_t* output) const {
+    auto* dest = reinterpret_cast<uint8_t*>(output);
+    size_t cursor = 0;
+    for (unsigned group = 1; group <= kRigGroups; ++group) {
+      const size_t end = group == kRigGroups ? featureTexels_ : featureOffsets_[group + 1];
+      const unsigned variants = kTextureVariants[group];
+      const size_t frameBytes = (end - featureOffsets_[group]) * 2 / variants;
+      for (unsigned shape = 0; shape < variants; ++shape) {
+        if (cursor + 4 > expression.length) return false;
+        const size_t offset = read32(expression.compressed + cursor);
+        if ((offset & 1) || offset > size || frameBytes > size - offset) return false;
+        std::memcpy(dest, atlas + offset, frameBytes);
+        cursor += 4;
+        dest += frameBytes;
+      }
+    }
+    return cursor == expression.length;
+  }
   RigLayer layer(unsigned i) const {
     const uint8_t* p = entry(i);
     return {read16(p), read16(p + 2), read16(p + 4), read16(p + 6), p[8], p[9], read16(p + 10), read32(p + 12),

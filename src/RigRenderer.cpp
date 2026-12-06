@@ -495,7 +495,8 @@ Rect stageFaceDamage(const RigScene& scene, Rect canvas, RigPose pose, RigTransf
 void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, uint8_t* stencil,
              const uint16_t* features, unsigned expression, unsigned browOverlay, RigPose pose,
              int firstBufferRow, uint16_t background, RigTransform transform, const WaveFrame& wave,
-             StageFaceArt stage) {
+             StageFaceArt stage, const WaveFrame& secondHand, const uint32_t* hairPalette,
+             unsigned formLight) {
   const int clipBottom = clip.y + clip.h;
   for (int y = clip.y; y < clipBottom; ++y) {
     const size_t offset = (y - firstBufferRow) * canvas.w + clip.x;
@@ -509,6 +510,7 @@ void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, ui
   for (unsigned i = 0; i < scene.layerCount(); ++i) {
     const RigLayer layer = scene.layer(i);
     if (!(layer.expressions & (1U << expression))) continue;
+    if ((layer.flags & HairOverlay) && !hairPalette) continue;
     if (addTears && (layer.group == 2 || layer.group == 3))
       tearLayers[layer.group - 2] = i;
     if (const StagePart part = stage.part(layer.group); part.pixels) {
@@ -531,19 +533,20 @@ void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, ui
     const Rect support = geometry.coverage(scene.bounds(i), layer.motion);
     if (((layer.flags & BrowOverlay) && browOverlay == 0) || !overlaps(support, clip)) continue;
     const auto* texture = layer.group ? scene.feature(layer, features, variant(layer.group, pose)) : layer.texture;
-    const unsigned blendFlags = layer.flags & ~LinearSampling;
+    const unsigned blendFlags = layer.flags & ~(LinearSampling | HairTint | HairOverlay);
     const bool linear = (layer.flags & LinearSampling) != 0;
+    const auto* palette = hairPalette && (layer.flags & HairTint) ? hairPalette : scene.palette();
     if (layer.group == 1 && blendFlags == ClippedToFace && pose.mouthRelax &&
         pose.mouth > 0 && pose.mouth <= kMouthCount) {
       drawLayer(layer, geometry, Rasterizer<ClippedToFace, true>{
-          clip, canvas.w, firstBufferRow, output, stencil, scene.palette(), texture, layer.width,
+          clip, canvas.w, firstBufferRow, output, stencil, palette, texture, layer.width,
           layer.height, browOverlay, scene.feature(layer, features, pose.mouth - 1),
           std::min<unsigned>(pose.mouthRelax, 32), linear});
       continue;
     }
     const auto draw = [&](auto flags) {
       constexpr unsigned mode = decltype(flags)::value;
-      drawLayer(layer, geometry, Rasterizer<mode>{clip, canvas.w, firstBufferRow, output, stencil, scene.palette(),
+      drawLayer(layer, geometry, Rasterizer<mode>{clip, canvas.w, firstBufferRow, output, stencil, palette,
                                                 texture, layer.width, layer.height, browOverlay, nullptr, 0, linear});
     };
     using NoFlags = std::integral_constant<unsigned, 0>;
@@ -563,22 +566,25 @@ void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, ui
                     canvas.w, firstBufferRow, output, stencil);
   }
 
-  if (wave.hand) {
+  const auto drawHand = [&](const WaveFrame& frame) {
+    if (!frame.hand) return;
     const auto drawOverlay = [&](unsigned i, auto flags) {
-      const auto& layer = wave.hand->layers[i];
+      const auto& layer = frame.hand->layers[i];
       if (!layer.pixels) return;
-      const auto quad = waveQuad(wave, layer, i);
+      const auto quad = waveQuad(frame, layer, i);
       const Rasterizer<decltype(flags)::value> draw{clip, canvas.w, firstBufferRow, output, stencil,
-          wave.hand->palette, layer.pixels, unsigned(layer.width), unsigned(layer.height),
-          wave.coverOpacity, nullptr, 0, true};
+          frame.hand->palette, layer.pixels, unsigned(layer.width), unsigned(layer.height),
+          frame.coverOpacity, nullptr, 0, true};
       draw.triangle(quad[0], quad[1], quad[2]);
       draw.triangle(quad[1], quad[3], quad[2]);
     };
     // The cover uses the same opacity weighting as the brow highlight layer.
-    if (wave.coverOpacity) drawOverlay(PropCover, std::integral_constant<unsigned, BrowOverlay>{});
+    if (frame.coverOpacity) drawOverlay(PropCover, std::integral_constant<unsigned, BrowOverlay>{});
     for (unsigned i = SleeveBack; i <= Cuff; ++i)
       drawOverlay(i, std::integral_constant<unsigned, 0>{});
-  }
+  };
+  drawHand(wave);
+  drawHand(secondHand);
 
   const int fade = canvas.h / 9;
   for (int y = clip.y; y < clipBottom; ++y) {
@@ -587,15 +593,17 @@ void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, ui
     const unsigned shade = fadeRow <= 0 ? 0U : std::lround(32.0f * std::pow(float(fadeRow) / (fade - 1), 1.5f));
     auto* bytes = reinterpret_cast<uint8_t*>(output + offset);
     for (int x = 0; x < clip.w; ++x) {
-      const uint16_t rgb = shade ? blend(background, output[offset + x], shade) : output[offset + x];
+      auto rgb = output[offset + x];
+      if (formLight && rgb != background) rgb = blend(0xffdf, rgb, formLight);
+      if (shade) rgb = blend(background, rgb, shade);
       bytes[2 * x] = rgb >> 8;
       bytes[2 * x + 1] = rgb;
     }
   }
 }
 
-Rect eyeDamage(const RigScene& scene, Rect canvas, RigPose pose) {
-  const Geometry geometry(scene, pose, {});
+Rect eyeDamage(const RigScene& scene, Rect canvas, RigPose pose, RigTransform transform) {
+  const Geometry geometry(scene, pose, transform);
   float left = canvas.w, top = canvas.h, right = 0, bottom = 0;
   for (unsigned i = 0; i < scene.layerCount(); ++i) {
     const RigLayer layer = scene.layer(i);

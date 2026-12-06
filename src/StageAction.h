@@ -57,6 +57,7 @@ struct StageFrame {
   DemoPose face;
   RigTransform camera;
   WaveFrame wave;
+  WaveFrame secondHand{};
 };
 
 inline WaveFrame stageHandFrame(StageAction action, float u, Rect authored, RigTransform camera,
@@ -96,8 +97,9 @@ inline WaveFrame stageHandFrame(StageAction action, float u, Rect authored, RigT
 }
 
 inline StageFrame stageFrame(StageAction action, uint32_t elapsed, Rect canvas, DemoPose rest,
-                             const WaveHand* hand, Character character) {
-  StageFrame frame{rest, {}, {}};
+                             const WaveHand* hand, Character character, RigTransform camera = {},
+                             Rect authored = {}) {
+  StageFrame frame{rest, camera, {}};
   if (elapsed >= stageDuration(action)) return frame;
   const float u = elapsed * 0.001f;
   const auto ease = [u](float from, float to) { return stageEase(from, to, u); };
@@ -272,10 +274,11 @@ inline StageFrame stageFrame(StageAction action, uint32_t elapsed, Rect canvas, 
   }
   if (zoom != 1 || dx || dy) {
     const float x = canvas.w * 0.5f, y = canvas.h * 0.55f;
-    frame.camera = {zoom, x * (1 - zoom) + dx, y * (1 - zoom) + dy};
+    frame.camera = {camera.scale * zoom, x + (camera.x - x) * zoom + dx,
+                    y + (camera.y - y) * zoom + dy};
   }
   if (hand && stageUsesHand(action)) {
-    frame.wave = stageHandFrame(action, u, canvas, frame.camera, *hand);
+    frame.wave = stageHandFrame(action, u, authored.w ? authored : canvas, frame.camera, *hand);
   }
   return frame;
 }
@@ -297,7 +300,9 @@ inline Rect stageDamage(const RigScene& scene, Rect canvas, const StageFrame& pr
   clip = combineDamage(clip, stageFaceDamage(scene, canvas, before, next.camera, previousArt));
   clip = combineDamage(clip, stageFaceDamage(scene, canvas, after, next.camera, nextArt));
   clip = combineDamage(clip, waveDamage(canvas, previous.wave));
-  return combineDamage(clip, waveDamage(canvas, next.wave));
+  clip = combineDamage(clip, waveDamage(canvas, next.wave));
+  clip = combineDamage(clip, waveDamage(canvas, previous.secondHand));
+  return combineDamage(clip, waveDamage(canvas, next.secondHand));
 }
 
 }  // namespace keshin2d

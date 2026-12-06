@@ -29,10 +29,12 @@ inline size_t waveDecodedBytes(const uint8_t* data, size_t size) {
 class WavePack {
  public:
   bool begin(const uint8_t* data, size_t size) {
-    constexpr unsigned count = kCharacterCount;
+    count_ = 0;
+    if (size < 4) return false;
+    const unsigned count = read16(data + 2);
     constexpr size_t recordBytes = 8 + WaveLayerCount * 12;
     const size_t table = 4 + count * recordBytes;
-    if (size < table || read16(data + 2) != count) return false;
+    if (!count || count > kMaxHands || size < table) return false;
     const unsigned colors = read16(data);
     const size_t textures = table + colors * sizeof(uint32_t);
     if (!colors || textures > size || read32(data + table) != 0) return false;
@@ -59,18 +61,24 @@ class WavePack {
         hand.palette = palette;
       }
     }
+    count_ = count;
     return true;
   }
 
   const WaveHand* hand(Character character) const {
-    const unsigned index = static_cast<unsigned>(character);
-    if (index >= kCharacterCount) return nullptr;
+    return handAt(static_cast<unsigned>(character));
+  }
+
+  const WaveHand* handAt(unsigned index) const {
+    if (index >= count_) return nullptr;
     const auto& hand = hands_[index];
     return hand.palette ? &hand : nullptr;
   }
 
  private:
-  WaveHand hands_[kCharacterCount]{};
+  static constexpr unsigned kMaxHands = 16;
+  unsigned count_ = 0;
+  WaveHand hands_[kMaxHands]{};
 };
 
 struct WaveFrame {

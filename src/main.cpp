@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <M5Unified.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iterator>
 #include <esp_heap_caps.h>
@@ -8,9 +9,14 @@
 #include <esp32s3/rom/miniz.h>
 #include <freertos/semphr.h>
 
+#include "ActionMenu.h"
 #include "AssetPack.h"
 #include "DemoMotion.h"
+#include "FeatureAtlas.h"
+#include "Gestures.h"
 #include "LiveMotion.h"
+#include "ModelAppearance.h"
+#include "ModelBundle.h"
 #include "RearTouch.h"
 #include "RigRenderer.h"
 #include "StageAction.h"
@@ -20,29 +26,26 @@
 #else
 #define KESHIN2D_BOARD_ASSET "cores3_bin"
 #endif
-extern const uint8_t chiwaStart[] asm("_binary_assets_chiwa_" KESHIN2D_BOARD_ASSET "_start");
-extern const uint8_t chiwaEnd[] asm("_binary_assets_chiwa_" KESHIN2D_BOARD_ASSET "_end");
-extern const uint8_t airoguStart[] asm("_binary_assets_airogu_airogu_" KESHIN2D_BOARD_ASSET "_start");
-extern const uint8_t airoguEnd[] asm("_binary_assets_airogu_airogu_" KESHIN2D_BOARD_ASSET "_end");
-extern const uint8_t stageStart[] asm("_binary_assets_stage_stage_" KESHIN2D_BOARD_ASSET "_start");
-extern const uint8_t stageEnd[] asm("_binary_assets_stage_stage_" KESHIN2D_BOARD_ASSET "_end");
-extern const uint8_t waveStart[] asm("_binary_assets_stage_wave_" KESHIN2D_BOARD_ASSET "_start");
-extern const uint8_t waveEnd[] asm("_binary_assets_stage_wave_" KESHIN2D_BOARD_ASSET "_end");
+extern const uint8_t modelsStart[] asm("_binary_assets_upstream_" KESHIN2D_BOARD_ASSET "_start");
+extern const uint8_t modelsEnd[] asm("_binary_assets_upstream_" KESHIN2D_BOARD_ASSET "_end");
+extern const uint8_t stageStart[] asm("_binary_assets_stage_stage_stopwatch_bin_start");
+extern const uint8_t stageEnd[] asm("_binary_assets_stage_stage_stopwatch_bin_end");
+extern const uint8_t waveStart[] asm("_binary_assets_stage_wave_stopwatch_bin_start");
+extern const uint8_t waveEnd[] asm("_binary_assets_stage_wave_stopwatch_bin_end");
 #undef KESHIN2D_BOARD_ASSET
 
 namespace {
 using namespace keshin2d;
 
-struct CharacterAssets {
+struct CharacterInfo {
   const char* name;
-  const uint8_t* start;
-  const uint8_t* end;
   TouchMotion motion;
 };
 
-const CharacterAssets characters[] = {
-    {"chiwa", chiwaStart, chiwaEnd, kDefaultTouchMotion},
-    {"airogu", airoguStart, airoguEnd, kAiroguTouchMotion},
+constexpr CharacterInfo characters[] = {
+    {"chiwa", kDefaultTouchMotion},
+    {"airogu", kAiroguTouchMotion},
+    {"kurage", kDefaultTouchMotion},
 };
 
 static_assert(std::size(characters) == kCharacterCount);
@@ -53,10 +56,13 @@ constexpr uint32_t kButton = 0x303248;
 constexpr int kControlsHeight = 32;
 constexpr int kButtonWidth = 110;
 constexpr int kButtonGap = 8;
-constexpr int kButtonHeight = 26;
+constexpr int kButtonHeight = STACKCHAN_DEVICE_STOPWATCH ? 40 : 26;
 constexpr unsigned kLiveFps = STACKCHAN_DEVICE_STOPWATCH ? 30 : 60;
 constexpr unsigned kDemoFps = 30;
 constexpr unsigned kStageFps = 30;
+constexpr Rect kArtwork{0, 0, 320, 336};
+constexpr Rect canvas = STACKCHAN_DEVICE_STOPWATCH ? kArtwork : Rect{0, 0, 224, 208};
+const RigTransform view = RigTransform::fit(kArtwork, canvas);
 #if !STACKCHAN_DEVICE_STOPWATCH
 constexpr unsigned kDmaBytes = 8192;
 uint8_t* dma = nullptr;
@@ -66,16 +72,32 @@ bool rearEnabled = false;
 uint32_t lastRearPollMs = 0;
 #endif
 
-AssetPack pack;
+AssetPack pack, demoPack;
 RigPack rigPack;
 RigScene scene;
-Rect canvas{};
-unsigned characterIndex = 0;
+ModelBundle models;
+unsigned characterIndex = unsigned(Character::Chiwa);
+bool chibi = false;
 tinfl_decompressor* inflater = nullptr;
 uint8_t* modelData = nullptr;
+uint8_t* featureAtlas = nullptr;
 uint8_t* workspace = nullptr;
+uint8_t* handData = nullptr;
+uint8_t* modelFaceData = nullptr;
+uint32_t* hairPalette = nullptr;
+int hairHue = 0;
 size_t modelCapacity = 0;
 size_t featureCapacity = 0;
+size_t atlasCapacity = 0;
+unsigned cachedFace = kExpressionCount;
+unsigned displayedFace = kExpressionCount;
+FeatureDecoder atlasDecoder;
+TaskHandle_t atlasTask = nullptr;
+StaticSemaphore_t atlasDoneStorage;
+SemaphoreHandle_t atlasDone = nullptr;
+std::atomic<size_t> atlasAvailable{0};
+std::atomic<bool> atlasCancelled{false};
+bool atlasJobPosted = false;
 HairSpring demoHair;
 LiveMotion liveMotion;
 uint64_t completeDemos = 0;
@@ -100,10 +122,20 @@ int64_t lastInputUs = 0;
 int64_t lastSlot = -1;
 StageFacePack stageFaces;
 WavePack stageHands;
-bool stageReady = false;
-bool stageMenu = false;
+StageFacePack modelStageFaces;
+WavePack gestures;
+Menu menu = Menu::Closed;
+ActionMenuLayout menuLayout;
+MenuPress menuPress;
 StageAction activeStage = StageAction::None;
+const Gesture* activeGesture = nullptr;
 StageFrame drawnStage{};
+bool changingForm = false;
+bool formSwapped = false;
+RigPose formPose{};
+unsigned formExpression = 0;
+int64_t lastFormFrameUs = 0;
+int64_t formRequestedUs = 0;
 
 struct Measurements {
   int64_t beganUs = 0;
@@ -157,38 +189,46 @@ bool inflate(tinfl_decompressor& inflater, const uint8_t* data, size_t inputByte
   return status == TINFL_STATUS_DONE && outputBytes == length;
 }
 
-bool openPack(const CharacterAssets& character) {
-  return pack.begin(character.start, uintptr_t(character.end) - uintptr_t(character.start)) &&
-         rigPack.begin(pack);
+bool openPack(const ModelAssets& assets) {
+  if (!pack.begin(assets.model.data, assets.model.size) || !(pack.canvas() == kArtwork) ||
+      !rigPack.begin(pack)) return false;
+  for (unsigned i = 0; i < pack.keyCount(); ++i) {
+    if (pack.motion(i).expression >= rigPack.count()) return false;
+  }
+  return true;
 }
 
-bool decodeScene(const CharacterAssets& character) {
-  return openPack(character) && pack.canvas() == canvas &&
-         rigPack.decodedSize() <= modelCapacity &&
-         inflate(*inflater, rigPack.compressed(), rigPack.compressedSize(),
-                 modelData, rigPack.decodedSize()) &&
-         scene.begin(modelData, rigPack.decodedSize());
+void* psram(size_t size) {
+  return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
 bool reserveStorage() {
-  for (const auto& character : characters) {
-    if (!openPack(character) || !(pack.canvas() == canvas)) return false;
-    modelCapacity = std::max(modelCapacity, rigPack.decodedSize());
+  size_t handCapacity = 0, faceCapacity = 0;
+  for (unsigned i = 0; i < kCharacterCount; ++i) {
+    for (bool form : {false, true}) {
+      const auto& assets = models.model(Character(i), form);
+      if (!openPack(assets)) return false;
+      modelCapacity = std::max(modelCapacity, rigPack.decodedSize());
+      atlasCapacity = std::max(atlasCapacity, rigPack.atlasDecodedSize());
+      featureCapacity = std::max(featureCapacity, assets.featureBytes);
+      handCapacity = std::max(handCapacity, waveDecodedBytes(assets.hands.data, assets.hands.size));
+      faceCapacity = std::max(faceCapacity, stageFaceDecodedBytes(assets.faces.data, assets.faces.size));
+    }
   }
-  // Reserve buffers once. The display retains its previous frame while the
-  // shared model and feature storage are loaded for the next character.
   inflater = static_cast<tinfl_decompressor*>(
       heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-  modelData = static_cast<uint8_t*>(heap_caps_malloc(modelCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!inflater || !modelData) return false;
-  for (const auto& character : characters) {
-    if (!decodeScene(character)) return false;
-    featureCapacity = std::max(featureCapacity, scene.featureBytes() * rigPack.count());
-  }
+  modelData = static_cast<uint8_t*>(psram(modelCapacity));
+  featureAtlas = static_cast<uint8_t*>(psram(atlasCapacity));
+  handData = static_cast<uint8_t*>(psram(handCapacity));
+  modelFaceData = static_cast<uint8_t*>(psram(faceCapacity));
+  hairPalette = static_cast<uint32_t*>(psram(65536 * sizeof(uint32_t)));
   const size_t frameAndStencil = canvas.bytes() * 3 / 2;
-  workspace = static_cast<uint8_t*>(
-      heap_caps_malloc(frameAndStencil + featureCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!workspace) return false;
+  workspace = static_cast<uint8_t*>(psram(frameAndStencil + featureCapacity));
+  if (!inflater || !modelData || !featureAtlas || !handData || !modelFaceData || !hairPalette || !workspace) {
+    Serial.printf("[keshin2d] memory allocation failed, atlas_bytes=%u free_psram=%u\n",
+                  unsigned(atlasCapacity), unsigned(ESP.getFreePsram()));
+    return false;
+  }
   liveFrame = reinterpret_cast<uint16_t*>(workspace);
   faceStencil = workspace + canvas.bytes();
   allFeatures = reinterpret_cast<uint16_t*>(workspace + frameAndStencil);
@@ -196,52 +236,126 @@ bool reserveStorage() {
 }
 
 template <typename Pack>
-uint8_t* loadStagePack(const uint8_t* data, size_t size, size_t decoded, Pack& pack) {
-  if (!decoded) return nullptr;
-  auto* pixels = static_cast<uint8_t*>(heap_caps_malloc(decoded, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!pixels) return nullptr;
-  if (inflate(*inflater, data + 8, size - 8, pixels, decoded) && pack.begin(pixels, decoded)) {
-    return pixels;
-  }
+void loadStagePack(const uint8_t* data, size_t size, size_t decoded, Pack& pack) {
+  if (!decoded) return;
+  auto* pixels = static_cast<uint8_t*>(psram(decoded));
+  if (!pixels) return;
+  if (inflate(*inflater, data + 8, size - 8, pixels, decoded) && pack.begin(pixels, decoded)) return;
+  pack = {};
   free(pixels);
-  return nullptr;
 }
 
-bool loadStageAssets() {
+void loadStageAssets() {
   const size_t faceSize = uintptr_t(stageEnd) - uintptr_t(stageStart);
   const size_t handSize = uintptr_t(waveEnd) - uintptr_t(waveStart);
-  const size_t faceBytes = stageFaceDecodedBytes(stageStart, faceSize);
-  const size_t handBytes = waveDecodedBytes(waveStart, handSize);
-  auto* faces = loadStagePack(stageStart, faceSize, faceBytes, stageFaces);
-  auto* hands = loadStagePack(waveStart, handSize, handBytes, stageHands);
-  if (faces && hands) {
-    Serial.printf("[keshin2d] acts=%u stage_psram=%u\n",
-                  kStageActionCount, unsigned(faceBytes + handBytes));
-    return true;
-  }
-  stageFaces = {};
-  stageHands = {};
-  free(faces);
-  free(hands);
-  Serial.println("[keshin2d] stage assets unavailable");
-  return false;
+  loadStagePack(stageStart, faceSize, stageFaceDecodedBytes(stageStart, faceSize), stageFaces);
+  loadStagePack(waveStart, handSize, waveDecodedBytes(waveStart, handSize), stageHands);
 }
 
-bool loadCharacter(unsigned index) {
-  if (!decodeScene(characters[index])) return false;
-  const size_t faceBytes = scene.featureBytes();
-  if (faceBytes * rigPack.count() > featureCapacity) return false;
-  auto* features = reinterpret_cast<uint8_t*>(allFeatures);
-  for (unsigned i = 0; i < rigPack.count(); ++i) {
-    const auto expression = rigPack.expression(i);
-    if (!inflate(*inflater, expression.compressed, expression.length, features + i * faceBytes, faceBytes)) {
-      return false;
+void decodeRemainingFaces() {
+  constexpr size_t sliceBytes = 64 * 1024;
+  const int64_t start = esp_timer_get_time();
+  while (atlasDecoder.readyBytes() < atlasDecoder.length() && !atlasCancelled.load()) {
+    const size_t end = std::min(atlasDecoder.length(), atlasDecoder.readyBytes() + sliceBytes);
+    if (!atlasDecoder.decodeTo(end)) {
+      Serial.println("[keshin2d] unable to finish expression atlas");
+      return;
     }
+    // Pixels already published are never changed by the decoder.
+    atlasAvailable.store(end);
+    vTaskDelay(1);
   }
+  if (!atlasCancelled.load()) {
+    Serial.printf("[keshin2d] expressions_ready_ms=%u\n",
+                  unsigned((esp_timer_get_time() - start) / 1000));
+  }
+}
+
+void atlasWorker(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    decodeRemainingFaces();
+    xSemaphoreGive(atlasDone);
+  }
+}
+
+void cancelAtlasJob() {
+  if (!atlasJobPosted) return;
+  atlasCancelled.store(true);
+  xSemaphoreTake(atlasDone, portMAX_DELAY);
+  atlasJobPosted = false;
+}
+
+void finishAtlasInBackground() {
+  atlasCancelled.store(false);
+  if (atlasTask) {
+    atlasJobPosted = true;
+    xTaskNotifyGive(atlasTask);
+  } else {
+    decodeRemainingFaces();
+  }
+}
+
+unsigned availableFace(unsigned expression) {
+  return expression < rigPack.count() && rigPack.faceReadyBytes(expression) <= atlasAvailable.load() ?
+      expression : 0;
+}
+
+const uint16_t* featuresFor(unsigned expression) {
+  if (expression >= rigPack.count()) return nullptr;
+  if (cachedFace == expression) return allFeatures;
+  cachedFace = kExpressionCount;
+  if (!scene.copyFeatures(rigPack.expression(expression), featureAtlas, atlasAvailable.load(), allFeatures)) {
+    Serial.printf("[keshin2d] invalid face atlas entry %u\n", expression);
+    return nullptr;
+  }
+  cachedFace = expression;
+  return allFeatures;
+}
+
+bool loadCharacter(unsigned index, bool form) {
+  cancelAtlasJob();
+  const int64_t start = esp_timer_get_time();
+  const auto& assets = models.model(Character(index), form);
+  if (!openPack(assets) || rigPack.decodedSize() > modelCapacity ||
+      !inflate(*inflater, rigPack.compressed(), rigPack.compressedSize(), modelData, rigPack.decodedSize()) ||
+      !scene.begin(modelData, rigPack.decodedSize(), rigPack.count()) ||
+      scene.featureBytes() != assets.featureBytes || scene.featureBytes() > featureCapacity ||
+      !atlasDecoder.begin(rigPack, featureAtlas, atlasCapacity) ||
+      !atlasDecoder.decodeTo(rigPack.faceReadyBytes(0))) return false;
+  atlasAvailable.store(atlasDecoder.readyBytes());
+  cachedFace = displayedFace = kExpressionCount;
+  if (!featuresFor(0)) return false;
+
+  gestures = {};
+  const size_t hands = waveDecodedBytes(assets.hands.data, assets.hands.size);
+  if (hands && inflate(*inflater, assets.hands.data + 8, assets.hands.size - 8, handData, hands)) {
+    if (!gestures.begin(handData, hands) || !gestures.handAt(15)) gestures = {};
+  }
+  modelStageFaces = {};
+  const size_t faces = stageFaceDecodedBytes(assets.faces.data, assets.faces.size);
+  if (faces && inflate(*inflater, assets.faces.data + 8, assets.faces.size - 8, modelFaceData, faces))
+    modelStageFaces.begin(modelFaceData, faces);
+
+  expressionIndex %= rigPack.count();
   characterIndex = index;
-  Serial.printf("[keshin2d] character=%s layers=%u rig_bytes=%u expressions=%u\n",
-                characters[index].name, scene.layerCount(), unsigned(rigPack.decodedSize()), rigPack.count());
+  chibi = form;
+  demoPack = pack;
+  if (pack.keyCount() <= 2) {
+    const auto source = models.model(Character(index)).model;
+    if (!demoPack.begin(source.data, source.size)) return false;
+  }
+  if (hairHue) tintHair(scene, hairPalette, hairHue);
+  Serial.printf("[keshin2d] character=%s chibi=%u layers=%u rig_bytes=%u expressions=%u initial_load_ms=%u\n",
+                characters[index].name, unsigned(chibi), scene.layerCount(),
+                unsigned(rigPack.decodedSize()), rigPack.count(), unsigned((esp_timer_get_time() - start) / 1000));
+  finishAtlasInBackground();
   return true;
+}
+
+StageFaceArt artFor(StageFace face) {
+  const auto art = modelStageFaces.faceAt(0, face);
+  return art.record || chibi ? art : stageFaces.face(Character(characterIndex), face);
 }
 
 const char* expressionLabel() {
@@ -293,14 +407,15 @@ void paintControl() {
   lcd.startWrite();
   lcd.fillRoundRect(buttonX, buttonY, kButtonWidth, kButtonHeight, 9, kButton);
   lcd.setFont(&fonts::Font2);
+  lcd.setTextSize(1);
   lcd.setTextColor(kText, kButton);
   const char* label = live ? "Live" : "Demo";
   lcd.drawCenterString(String(label) + "  >",
-                       buttonX + kButtonWidth / 2, buttonY + 5);
+                       buttonX + kButtonWidth / 2, buttonY + (kButtonHeight - lcd.fontHeight()) / 2);
   {
     lcd.fillRoundRect(faceButtonX, buttonY, kButtonWidth, kButtonHeight, 9, kButton);
     lcd.drawCenterString(String(live ? expressionLabel() : "Face") + "  >",
-                         faceButtonX + kButtonWidth / 2, buttonY + 5);
+                         faceButtonX + kButtonWidth / 2, buttonY + (kButtonHeight - lcd.fontHeight()) / 2);
   }
   lcd.endWrite();
 }
@@ -314,6 +429,9 @@ struct RenderJob {
   RigTransform camera;
   WaveFrame wave;
   StageFaceArt stage;
+  WaveFrame secondHand;
+  const uint32_t* hairPalette;
+  unsigned formLight;
 };
 
 RenderJob upperJob{};
@@ -322,7 +440,7 @@ void renderTile(const RenderJob& job, uint8_t* tile) {
   if (!tile) {
     drawRig(scene, canvas, job.clip, liveFrame, faceStencil,
             job.features, job.expression, job.overlay, job.pose, 0, kRigBackground,
-            job.camera, job.wave, job.stage);
+            job.camera, job.wave, job.stage, job.secondHand, job.hairPalette, job.formLight);
     return;
   }
   auto* pixels = reinterpret_cast<uint16_t*>(tile);
@@ -332,7 +450,7 @@ void renderTile(const RenderJob& job, uint8_t* tile) {
     const int h = std::min(kTileRows, clip.y + clip.h - y);
     const Rect band{clip.x, y, clip.w, h};
     drawRig(scene, canvas, band, pixels, mask, job.features, job.expression, job.overlay, job.pose,
-            y, kRigBackground, job.camera, job.wave, job.stage);
+            y, kRigBackground, job.camera, job.wave, job.stage, job.secondHand, job.hairPalette, job.formLight);
     if (clip.w == canvas.w) {
       std::memcpy(liveFrame + y * canvas.w, pixels, size_t(h) * canvas.w * 2);
     } else {
@@ -352,12 +470,17 @@ void renderWorker(void*) {
   }
 }
 
-void paintPose(RigPose pose, Rect clip, unsigned expression, RigTransform camera = {},
-               const WaveFrame& wave = {}, StageFaceArt stage = {}) {
+void paintPose(RigPose pose, Rect clip, unsigned expression, RigTransform camera = view,
+               const WaveFrame& wave = {}, StageFaceArt stage = {},
+               const WaveFrame& secondHand = {}, unsigned formLight = 0) {
+  expression = availableFace(expression);
+  if (expression != displayedFace) clip = canvas;
   if (clip.w <= 0 || clip.h <= 0) return;
+  const auto* face = featuresFor(expression);
+  if (!face) return;
   const unsigned overlay = rigPack.expression(expression).browOverlay;
-  const auto* face = allFeatures + expression * (scene.featureBytes() / 2);
-  RenderJob job{pose, clip, face, expression, overlay, camera, wave, stage};
+  RenderJob job{pose, clip, face, expression, overlay, camera, wave, stage, secondHand,
+                hairHue ? hairPalette : nullptr, formLight};
   if (renderTask && clip.h >= canvas.h / 2) {
     // Both cores render to disjoint scanlines of the same framebuffer.
     const int upperHeight = std::clamp((canvas.h * 45 / 100) - clip.y, 2, std::min(clip.h - 2, kTileRows)) & ~1;
@@ -372,19 +495,21 @@ void paintPose(RigPose pose, Rect clip, unsigned expression, RigTransform camera
     renderTile(job, renderTiles[0]);
   }
   paint(clip, reinterpret_cast<const uint8_t*>(liveFrame), canvas.w, clip.x, clip.y);
+  displayedFace = expression;
 }
 
 void finishStage(int64_t nowUs, bool completed) {
-  if (activeStage == StageAction::None) return;
-  const auto& info = kStageActions[unsigned(activeStage)];
+  if (activeStage == StageAction::None && !activeGesture) return;
+  const char* name = activeGesture ? activeGesture->label : kStageActions[unsigned(activeStage)].id;
   const auto elapsedUs = std::max<int64_t>(1, nowUs - modeStartedUs);
   const auto average = metrics.count ? unsigned(metrics.totalUs / metrics.count) : 0;
   Serial.printf("[keshin2d] act=%s result=%s frames=%u fps=%.1f draw_avg_us=%u "
                 "draw_max_us=%u skipped=%u\n",
-                info.id, completed ? "complete" : "interrupted", unsigned(metrics.count),
+                name, completed ? "complete" : "interrupted", unsigned(metrics.count),
                 metrics.count * 1000000.0f / elapsedUs, average,
                 unsigned(metrics.maxDurationUs), unsigned(metrics.skipped));
   activeStage = StageAction::None;
+  activeGesture = nullptr;
 }
 
 void changeMode(bool useLive) {
@@ -396,7 +521,7 @@ void changeMode(bool useLive) {
     drawnPose = {};
     paintPose(drawnPose, canvas, expressionIndex);
   } else {
-    const DemoPose start = sampleDemo(pack, 0);
+    const DemoPose start = sampleDemo(demoPack, 0);
     drawnPose = start.rig;
     demoExpression = start.expression;
     demoHair.reset(float(drawnPose.yaw) / kHeadPoseLimit);
@@ -415,18 +540,18 @@ void changeMode(bool useLive) {
 void updateDemo(int64_t nowUs) {
   const int64_t startedUs = esp_timer_get_time();
   const uint64_t elapsedUs = nowUs - modeStartedUs;
-  DemoPose frame = sampleDemo(pack, elapsedUs);
+  DemoPose frame = sampleDemo(demoPack, elapsedUs);
   const float dt = std::clamp((nowUs - lastDemoUpdateUs) * 0.000001f, 0.0f, 0.1f);
   lastDemoUpdateUs = nowUs;
   frame.rig.sway = demoHair.update(float(frame.rig.yaw) / kHeadPoseLimit, dt);
-  paintPose(frame.rig, motionDamage(scene, canvas, drawnPose, frame.rig), frame.expression);
+  paintPose(frame.rig, motionDamage(scene, canvas, drawnPose, frame.rig, view), frame.expression);
   drawnPose = frame.rig;
   if (frame.expression != demoExpression) {
     demoExpression = frame.expression;
     Serial.printf("[keshin2d] demo_expression=%s\n", rigPack.expression(frame.expression).label);
   }
-  if (elapsedUs / pack.durationUs() != completeDemos) {
-    completeDemos = elapsedUs / pack.durationUs();
+  if (elapsedUs / demoPack.durationUs() != completeDemos) {
+    completeDemos = elapsedUs / demoPack.durationUs();
     Serial.printf("[keshin2d] demo_laps=%u\n", unsigned(completeDemos));
   }
   metrics.note(startedUs, true);
@@ -440,10 +565,11 @@ void updateLive(int64_t nowUs, bool faceChanged = false) {
                      next.sway != drawnPose.sway || next.roll != drawnPose.roll ||
                      next.lift != drawnPose.lift;
   const bool eyesChanged = next.eyes != drawnPose.eyes;
+  faceChanged |= displayedFace != availableFace(expressionIndex);
   if (!faceChanged && !moved && !eyesChanged) return;
   const int64_t startedUs = esp_timer_get_time();
-  const Rect clip = moved || faceChanged ? motionDamage(scene, canvas, drawnPose, next) :
-      eyeDamage(scene, canvas, next);
+  const Rect clip = moved || faceChanged ? motionDamage(scene, canvas, drawnPose, next, view) :
+      eyeDamage(scene, canvas, next, view);
   if (clip.w && clip.h) paintPose(next, clip, expressionIndex);
   drawnPose = next;
   metrics.note(startedUs, moved);
@@ -452,7 +578,7 @@ void updateLive(int64_t nowUs, bool faceChanged = false) {
 void cycleExpression() {
   const int64_t startedUs = esp_timer_get_time();
   expressionIndex = (expressionIndex + 1) % rigPack.count();
-  if (live && activeStage == StageAction::None) {
+  if (live && activeStage == StageAction::None && !activeGesture) {
     updateLive(esp_timer_get_time(), true);
     paintControl();
   } else {
@@ -463,15 +589,19 @@ void cycleExpression() {
                 unsigned(esp_timer_get_time() - startedUs));
 }
 
+bool switchModel(unsigned target, bool form) {
+  const unsigned previous = characterIndex;
+  const bool previousForm = chibi;
+  if (loadCharacter(target, form)) return true;
+  ready = loadCharacter(previous, previousForm);
+  Serial.println("[keshin2d] model switch failed");
+  return false;
+}
+
 void switchCharacter() {
   const int64_t startedUs = esp_timer_get_time();
-  const unsigned previous = characterIndex;
-  const unsigned next = (previous + 1) % std::size(characters);
-  if (!loadCharacter(next)) {
-    ready = loadCharacter(previous);
-    Serial.println("[keshin2d] character switch failed");
-    return;
-  }
+  const unsigned next = (characterIndex + 1) % std::size(characters);
+  if (!switchModel(next, false)) return;
   changeMode(live);
   Serial.printf("[keshin2d] switched=%s mode=%s switch_us=%u\n",
                 characters[characterIndex].name, live ? "live" : "demo",
@@ -490,70 +620,156 @@ bool rearTapped(uint32_t nowMs) {
 void updateStage(int64_t nowUs) {
   const auto elapsedMs = uint32_t((nowUs - modeStartedUs) / 1000);
   const auto character = static_cast<Character>(characterIndex);
-  const auto frame = stageFrame(activeStage, elapsedMs, canvas, {{}, live ? expressionIndex : 0},
-                                stageHands.hand(character), character);
-  const auto art = stageFaces.face(character, frame.face.rig.stageFace);
-  const auto previousArt = stageFaces.face(character, drawnStage.face.rig.stageFace);
+  const DemoPose rest{{}, live ? expressionIndex : 0};
+  const StageFrame frame = activeGesture
+      ? gesturePerformance(*activeGesture, elapsedMs, canvas, kArtwork, view, rest, gestures, character, chibi)
+      : stageFrame(activeStage, elapsedMs, canvas, rest, stageHands.hand(character), character, view, kArtwork);
+  const auto art = artFor(frame.face.rig.stageFace);
+  const auto previousArt = artFor(drawnStage.face.rig.stageFace);
   const Rect clip = lastSlot < 0 ? canvas : stageDamage(scene, canvas, drawnStage, frame, previousArt, art);
   if (clip.w && clip.h) {
-    paintPose(frame.face.rig, clip, frame.face.expression, frame.camera, frame.wave, art);
+    paintPose(frame.face.rig, clip, frame.face.expression, frame.camera, frame.wave, art, frame.secondHand);
     metrics.note(nowUs, true);
   }
   drawnStage = frame;
 }
 
-Rect stageButton(unsigned index) {
-  constexpr unsigned columns = 3;
-  constexpr int gap = 7;
-  auto& lcd = M5.Display;
-  const int menuWidth = std::min(330, lcd.width() - (STACKCHAN_DEVICE_STOPWATCH ? 90 : 32));
-  const int itemWidth = (menuWidth - 2 * gap) / columns;
-  const unsigned row = index / columns;
-  const int count = int(std::min(columns, kStageActionCount - row * columns));
-  const int rowWidth = count * itemWidth + (count - 1) * gap;
-  return {(lcd.width() - rowWidth) / 2 + int(index % columns) * (itemWidth + gap),
-          lcd.height() / 2 - 67 + int(row) * 43, itemWidth, 35};
+const char* menuLabel(const MenuTile& tile) {
+  switch (tile.action) {
+    case MenuAction::Transform: return chibi ? "Return form" : "Transform";
+    case MenuAction::Act: return kStageActions[tile.index + 1].label;
+    case MenuAction::Hand: return kGestures[tile.index].label;
+    case MenuAction::Color: return kHairColors[tile.index].label;
+    case MenuAction::ShowHands: return menu == Menu::MoreHands ? "Previous" : "Hands";
+    case MenuAction::ShowMoreHands: return "Next";
+    case MenuAction::ShowHair: return "Hair color";
+    case MenuAction::Back: return "Back";
+  }
+  return "";
 }
 
-Rect stageBack() {
+void paintMenuTile(unsigned i, bool pressed = false) {
+  const auto& tile = menuLayout.tile(i);
+  const Rect box = tile.box;
   auto& lcd = M5.Display;
-  return {(lcd.width() - 100) / 2, lcd.height() / 2 + 69, 100, 31};
+  const bool transform = tile.action == MenuAction::Transform;
+  const bool selected = tile.action == MenuAction::Color && hairHue == kHairColors[tile.index].shift;
+  const uint32_t color = pressed ? 0x7275be : (transform ? 0x57518f : (selected ? 0x515572 : kButton));
+  lcd.setFont(&fonts::Font2);
+  lcd.setTextSize(STACKCHAN_DEVICE_STOPWATCH ? (box.h >= 50 ? 1.45f : 1.2f) : 1.0f);
+  lcd.fillRoundRect(box.x, box.y, box.w, box.h, 10, color);
+  lcd.setTextColor(kText, color);
+  lcd.drawCenterString(menuLabel(tile), box.x + box.w / 2, box.y + (box.h - lcd.fontHeight()) / 2);
 }
 
-void drawStageButton(Rect box, const char* label) {
-  auto& lcd = M5.Display;
-  lcd.fillRoundRect(box.x, box.y, box.w, box.h, 8, kButton);
-  lcd.setTextColor(kText, kButton);
-  lcd.drawCenterString(label, box.x + box.w / 2, box.y + (box.h - lcd.fontHeight()) / 2);
-}
-
-void showStageMenu() {
+void showMenu(Menu page) {
   finishStage(esp_timer_get_time(), false);
-  stageMenu = true;
+  menu = page;
   trackedTouch = false;
   auto& lcd = M5.Display;
+  menuLayout.build(page, lcd.width(), lcd.height());
+  menuPress.reset(M5.Touch.getCount() != 0);
   lcd.startWrite();
   lcd.fillScreen(kBackground);
-  lcd.setFont(&fonts::Font2);
-  lcd.setTextColor(kText, kBackground);
-  lcd.drawCenterString("Acts", lcd.width() / 2, lcd.height() / 2 - 103);
-  for (unsigned i = 0; i < kStageActionCount; ++i) {
-    drawStageButton(stageButton(i), kStageActions[i + 1].label);
+  if (STACKCHAN_DEVICE_STOPWATCH || page != Menu::Acts) {
+    const char* title = page == Menu::Acts ? "Acts" : page == Menu::Hands ? "Hands  1/2" :
+        page == Menu::MoreHands ? "Hands  2/2" : "Hair color";
+    lcd.setFont(&fonts::Font2);
+    lcd.setTextSize(STACKCHAN_DEVICE_STOPWATCH ? 1.55f : 1.0f);
+    lcd.setTextColor(kText, kBackground);
+    const int titleY = STACKCHAN_DEVICE_STOPWATCH ? (page == Menu::Acts ? 30 : 62) : 16;
+    lcd.drawCenterString(title, lcd.width() / 2, titleY);
   }
-  drawStageButton(stageBack(), "Back");
+  for (unsigned i = 0; i < menuLayout.count(); ++i) paintMenuTile(i);
+  lcd.setTextSize(1);
   lcd.endWrite();
 }
 
-void startStage(StageAction action) {
-  stageMenu = false;
+void closeMenu() {
+  menu = Menu::Closed;
+  M5.Display.fillScreen(kBackground);
+  changeMode(live);
+}
+
+void startStage(StageAction action, const Gesture* gesture = nullptr) {
+  if (stageUsesHand(action) && (chibi || !stageHands.hand(Character(characterIndex)))) {
+    gesture = &kGestures[action == StageAction::Wave ? 0 : 4];
+  }
+  menu = Menu::Closed;
   activeStage = action;
+  activeGesture = gesture;
   M5.Display.fillScreen(kBackground);
   paintControl();
   modeStartedUs = esp_timer_get_time();
   lastSlot = -1;
   metrics = {modeStartedUs};
   Serial.printf("[keshin2d] act=%s character=%s\n",
-                kStageActions[unsigned(action)].id, characters[characterIndex].name);
+                gesture ? gesture->label : kStageActions[unsigned(action)].id, characters[characterIndex].name);
+}
+
+void startForm() {
+  formRequestedUs = esp_timer_get_time();
+  menu = Menu::Closed;
+  changingForm = true;
+  formSwapped = false;
+  formPose = drawnPose;
+  formExpression = live ? expressionIndex : demoExpression;
+  lastFormFrameUs = 0;
+  M5.Display.fillScreen(kBackground);
+  paintControl();
+  modeStartedUs = esp_timer_get_time();
+}
+
+void updateForm(int64_t nowUs) {
+  if (nowUs - lastFormFrameUs < 33333) return;
+  lastFormFrameUs = nowUs;
+  auto elapsed = uint32_t((nowUs - modeStartedUs) / 1000);
+  bool firstNewFrame = false;
+  if (!formSwapped && elapsed >= kFormSwapMs) {
+    if (!switchModel(characterIndex, !chibi)) {
+      changingForm = false;
+      if (ready) changeMode(live);
+      return;
+    }
+    formSwapped = true;
+    firstNewFrame = true;
+    elapsed = kFormSwapMs;
+    lastFormFrameUs = esp_timer_get_time();
+    modeStartedUs = lastFormFrameUs - kFormSwapMs * 1000LL;
+  }
+  if (elapsed >= kFormDurationMs) {
+    changingForm = false;
+    changeMode(live);
+    return;
+  }
+  const auto effect = formEffect(canvas, view, elapsed);
+  paintPose(formPose, canvas, formExpression % rigPack.count(), effect.camera, {}, {}, {}, effect.light);
+  if (firstNewFrame) {
+    Serial.printf("[keshin2d] form_shown=%s release_to_frame_ms=%u\n",
+                  chibi ? "chibi" : "regular", unsigned((esp_timer_get_time() - formRequestedUs) / 1000));
+  }
+}
+
+void pickMenuItem(const MenuTile& tile) {
+  switch (tile.action) {
+    case MenuAction::Transform: startForm(); break;
+    case MenuAction::Act: startStage(StageAction(tile.index + 1)); break;
+    case MenuAction::Hand:
+      if (gestures.handAt(0)) startStage(StageAction::None, &kGestures[tile.index]);
+      break;
+    case MenuAction::Color:
+      hairHue = kHairColors[tile.index].shift;
+      if (hairHue) tintHair(scene, hairPalette, hairHue);
+      closeMenu();
+      break;
+    case MenuAction::ShowHands: showMenu(Menu::Hands); break;
+    case MenuAction::ShowMoreHands: showMenu(Menu::MoreHands); break;
+    case MenuAction::ShowHair: showMenu(Menu::Hair); break;
+    case MenuAction::Back:
+      if (menu == Menu::Acts) closeMenu();
+      else showMenu(Menu::Acts);
+      break;
+  }
 }
 
 bool hit(const m5::Touch_Class::touch_detail_t& touch, Rect box) {
@@ -570,17 +786,24 @@ void pollInput(int64_t nowUs) {
   const auto touch = M5.Touch.getDetail();
   const bool modeClicked = STACKCHAN_DEVICE_STOPWATCH && M5.BtnA.wasClicked();
   const bool modeHeld = STACKCHAN_DEVICE_STOPWATCH && M5.BtnA.wasHold();
-  if (stageMenu) {
-    const bool clicked = touch.wasClicked();
-    if (modeClicked || (clicked && hit(touch, stageBack()))) {
-      stageMenu = false;
-      M5.Display.fillScreen(kBackground);
-      changeMode(live);
-    } else if (clicked) {
-      for (unsigned i = 0; i < kStageActionCount; ++i) {
-        if (!hit(touch, stageButton(i))) continue;
-        startStage(StageAction(i + 1));
-        break;
+  if (changingForm) return;
+  if (menu != Menu::Closed) {
+    if (modeClicked) {
+      if (menu == Menu::Acts) closeMenu();
+      else showMenu(Menu::Acts);
+    } else {
+      const int previous = menuPress.highlighted();
+      const int picked = menuPress.update(menuLayout, M5.Touch.getCount() != 0, touch.x, touch.y);
+      const int highlighted = menuPress.highlighted();
+      if (picked >= 0) {
+        pickMenuItem(menuLayout.tile(unsigned(picked)));
+      } else if (previous != highlighted) {
+        auto& lcd = M5.Display;
+        lcd.startWrite();
+        if (previous >= 0) paintMenuTile(unsigned(previous));
+        if (highlighted >= 0) paintMenuTile(unsigned(highlighted), true);
+        lcd.setTextSize(1);
+        lcd.endWrite();
       }
     }
     return;
@@ -602,8 +825,8 @@ void pollInput(int64_t nowUs) {
     cycleExpression();
     return;
   }
-  if (stageReady && (modeHeld || (overMode && touch.wasHold()))) {
-    showStageMenu();
+  if (modeHeld || (overMode && touch.wasHold())) {
+    showMenu(Menu::Acts);
     return;
   }
   if ((overMode && touch.wasClicked()) || modeClicked) {
@@ -613,7 +836,7 @@ void pollInput(int64_t nowUs) {
   const bool onAvatar = touch.base_x >= originX && touch.base_x < originX + canvas.w &&
                         touch.base_y >= originY && touch.base_y < originY + canvas.h;
   trackedTouch = M5.Touch.getCount() && touch.isPressed() && onAvatar;
-  if (trackedTouch && (!live || activeStage != StageAction::None)) {
+  if (trackedTouch && (!live || activeStage != StageAction::None || activeGesture)) {
     changeMode(true);
     trackedTouch = true;
   }
@@ -644,11 +867,10 @@ void setup() {
   M5.Display.fillScreen(kBackground);
   const int screenW = M5.Display.width();
   const int screenH = M5.Display.height();
-  if (!openPack(characters[characterIndex])) {
+  if (!models.begin(modelsStart, uintptr_t(modelsEnd) - uintptr_t(modelsStart))) {
     errorScreen("Invalid animation data");
     return;
   }
-  canvas = pack.canvas();
   if (canvas.w > screenW || canvas.h + kControlsHeight > screenH ||
       (STACKCHAN_DEVICE_STOPWATCH ? screenW != screenH : screenW != 320 || screenH != 240)) {
     errorScreen("Wrong display for this build");
@@ -656,26 +878,36 @@ void setup() {
   }
   originX = ((screenW - canvas.w) / 2) & ~1;
   originY = ((screenH - canvas.h - kControlsHeight) / 2) & ~1;
-  buttonY = (originY + canvas.h + screenH - kButtonHeight) / 2;
+  buttonY = STACKCHAN_DEVICE_STOPWATCH ? screenH - 32 - kButtonHeight :
+      (originY + canvas.h + screenH - kButtonHeight) / 2;
   M5.Display.setFont(&fonts::Font2);
   M5.Display.setTextColor(kText, kBackground);
   M5.Display.drawCenterString("Loading Chiwa", screenW / 2, screenH / 2);
 #if !STACKCHAN_DEVICE_STOPWATCH
   dma = static_cast<uint8_t*>(heap_caps_malloc(2 * kDmaBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
 #endif
-  if (!reserveStorage() || !loadCharacter(characterIndex)) {
+  const bool memoryReady = reserveStorage();
+  if (memoryReady) {
+    atlasDone = xSemaphoreCreateBinaryStatic(&atlasDoneStorage);
+    if (atlasDone) xTaskCreatePinnedToCore(atlasWorker, "keshin2d-atlas", 4096, nullptr, 1, &atlasTask, 0);
+  }
+  if (!memoryReady || !loadCharacter(characterIndex, chibi)) {
     free(inflater);
     free(modelData);
+    free(featureAtlas);
     free(workspace);
+    free(handData);
+    free(modelFaceData);
+    free(hairPalette);
     M5.Display.fillScreen(kBackground);
     errorScreen("Unable to load live poses");
     return;
   }
-  stageReady = loadStageAssets();
+  loadStageAssets();
   Serial.printf("[keshin2d] demo_keys=%u rate=%u duration_ms=%u\n",
-                pack.keyCount(), pack.sampleRate(), unsigned(pack.durationUs() / 1000));
+                demoPack.keyCount(), demoPack.sampleRate(), unsigned(demoPack.durationUs() / 1000));
   renderDone = xSemaphoreCreateBinaryStatic(&renderDoneStorage);
-  if (renderDone) xTaskCreatePinnedToCore(renderWorker, "keshin2d-draw", 6144, nullptr, 1, &renderTask, 0);
+  if (renderDone) xTaskCreatePinnedToCore(renderWorker, "keshin2d-draw", 6144, nullptr, 2, &renderTask, 0);
   const size_t tileBytes = canvas.w * kTileRows * 3;
   for (unsigned core = 0; core < (renderTask ? 2U : 1U); ++core) {
     if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < tileBytes + 60000) break;
@@ -706,13 +938,19 @@ void loop() {
   }
   pollInput(esp_timer_get_time());
   const int64_t nowUs = esp_timer_get_time();
-  if (stageMenu) {
+  if (changingForm) {
+    updateForm(nowUs);
+    delay(1);
+    return;
+  }
+  if (!ready || menu != Menu::Closed) {
     delay(1);
     return;
   }
 
-  const bool acting = activeStage != StageAction::None;
-  if (acting && (nowUs - modeStartedUs) / 1000 >= stageDuration(activeStage)) {
+  const bool acting = activeStage != StageAction::None || activeGesture;
+  const auto duration = activeGesture ? activeGesture->duration : stageDuration(activeStage);
+  if (acting && (nowUs - modeStartedUs) / 1000 >= duration) {
     finishStage(nowUs, true);
     changeMode(live);
     return;
