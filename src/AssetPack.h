@@ -14,7 +14,8 @@ inline constexpr unsigned kBlinkCount = 4;
 inline constexpr unsigned kMouthCount = 5;
 inline constexpr unsigned kVowelCount = 5;
 inline constexpr unsigned kVowelLevels = 2;
-inline constexpr unsigned kExpressionCount = 22;
+inline constexpr unsigned kLegacyExpressionCount = 22;
+inline constexpr unsigned kExpressionCount = 26;
 inline constexpr unsigned kCenterGaze = kGazeCount / 2;
 
 struct Rect {

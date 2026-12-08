@@ -30,6 +30,11 @@ struct RigTransform {
   float scale = 1;
   float x = 0, y = 0;
 
+  static RigTransform fit(Rect source, Rect target) {
+    const float scale = std::min(float(target.w) / source.w, float(target.h) / source.h);
+    return {scale, (target.w - source.w * scale) * 0.5f,
+            (target.h - source.h * scale) * 0.5f};
+  }
 };
 
 inline bool operator==(RigTransform a, RigTransform b) {
@@ -46,8 +51,10 @@ Rect stageFaceDamage(const RigScene& scene, Rect canvas, RigPose pose, RigTransf
 void drawRig(const RigScene& scene, Rect canvas, Rect clip, uint16_t* output, uint8_t* stencil,
              const uint16_t* features, unsigned expression, unsigned browOverlay, RigPose pose,
              int firstBufferRow = 0, uint16_t background = kRigBackground, RigTransform transform = {},
-             const WaveFrame& wave = {}, StageFaceArt stage = {});
+             const WaveFrame& wave = {}, StageFaceArt stage = {},
+             const WaveFrame& secondHand = {}, const uint32_t* hairPalette = nullptr,
+             unsigned formLight = 0);
 
-Rect eyeDamage(const RigScene& scene, Rect canvas, RigPose pose);
+Rect eyeDamage(const RigScene& scene, Rect canvas, RigPose pose, RigTransform transform = {});
 
 }  // namespace keshin2d

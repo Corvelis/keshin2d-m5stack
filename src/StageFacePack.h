@@ -50,9 +50,11 @@ class StageFacePack {
  public:
   bool begin(const uint8_t* data, size_t size) {
     data_ = nullptr;
-    constexpr unsigned count = kCharacterCount * kStageFaceCount;
+    if (size < 4) return false;
+    const unsigned count = read16(data + 2);
     const size_t table = 4 + count * kStageFaceBytes;
-    if (size < table || read16(data + 2) != count) return false;
+    if (size < table || !count || count > kCharacterCount * kStageFaceCount ||
+        count % kStageFaceCount) return false;
     const unsigned colors = read16(data);
     const size_t textures = table + colors * sizeof(uint32_t);
     if (!colors || textures > size || read32(data + table) != 0) return false;
@@ -64,7 +66,7 @@ class StageFacePack {
         const uint8_t* p = record + 4 + (group - 1) * kStagePartBytes;
         const unsigned w = read16(p), h = read16(p + 2);
         const size_t offset = read32(p + 12);
-        if (!offset && !w && !h && group >= 4) continue;
+        if (!offset && !w && !h && group >= 2) continue;
         if (!w || !h || w > 320 || h > 336 || !read16(p + 8) || !read16(p + 10) ||
             offset < textures || offset > size || (offset & 1) || size_t(w) * h * 2 > size - offset) return false;
         const auto* pixels = reinterpret_cast<const uint16_t*>(data + offset);
@@ -73,12 +75,17 @@ class StageFacePack {
     }
     data_ = data;
     palette_ = reinterpret_cast<const uint32_t*>(data + table);
+    count_ = count;
     return true;
   }
 
   StageFaceArt face(Character character, StageFace face) const {
-    const unsigned c = static_cast<unsigned>(character), f = static_cast<unsigned>(face);
-    if (!data_ || c >= kCharacterCount || !f || f > kStageFaceCount) return {};
+    return faceAt(static_cast<unsigned>(character), face);
+  }
+
+  StageFaceArt faceAt(unsigned c, StageFace face) const {
+    const unsigned f = static_cast<unsigned>(face);
+    if (!data_ || c >= count_ / kStageFaceCount || !f || f > kStageFaceCount) return {};
     const auto* record = data_ + 4 + (c * kStageFaceCount + f - 1) * kStageFaceBytes;
     if (!read32(record + kStageMouthOffsetField)) return {};
     return {data_, record, palette_};
@@ -87,6 +94,7 @@ class StageFacePack {
  private:
   const uint8_t* data_ = nullptr;
   const uint32_t* palette_ = nullptr;
+  unsigned count_ = 0;
 };
 
 }  // namespace keshin2d
